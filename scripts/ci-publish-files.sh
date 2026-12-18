@@ -24,10 +24,12 @@ for f in "$@"; do
     sz=$(stat -c %s "$p")
     sum=$(sha256sum "$p" | cut -d' ' -f1)
     printf '%s/%s%s\t%s\t%s\t%s\n' "$folder" "$name" "$suffix" "$p" "$sz" "$sum" >> "$manifest"
+    ok=0
     for i in 1 2 3 4 5; do
-      gh release upload "$tag" "$p" --clobber && break
+      if gh release upload "$tag" "$p" --clobber -R "$GITHUB_REPOSITORY"; then ok=1; break; fi
       echo "upload failed, retrying ($i)"; sleep $((i * 15))
     done
+    [ "$ok" = 1 ] || { echo "could not upload $p"; exit 1; }
   done
 done
 cat "$manifest"
