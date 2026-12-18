@@ -10,7 +10,9 @@
 #include "em_io.h"
 #include "em_normalize.h"
 
-#define MAXQ 12           // query tokens considered
+#define MAXQ 12           // query tokens parsed
+#define MAXW 8            // query words used to gather candidates
+#define MAX_CANDS 150000  // keeps memory under ~8 MB on the device
 #define POST_SIZE 10
 #define WIDE 120          // candidates read in full, by text x importance x distance (300 km)
 #define CLOSE 40          // ... and by closeness (4 km), for category searches
@@ -157,7 +159,7 @@ typedef struct {
     uint32_t rec;
     uint16_t qlat, qlon;
     uint8_t imp, kind;
-    float w[MAXQ];
+    float w[MAXW];
 } cand_t;
 
 typedef struct {
@@ -194,7 +196,7 @@ static cand_t *cset_get(cset_t *s, uint32_t rec) {
         if (s->c[s->hash[h]].rec == rec) return &s->c[s->hash[h]];
         h = (h + 1) & s->hmask;
     }
-    if (s->n >= 400000) return NULL;  // enough candidates
+    if (s->n >= MAX_CANDS) return NULL;  // enough candidates
     if (s->n == s->cap) {
         s->cap *= 2;
         s->c = realloc(s->c, sizeof(cand_t) * s->cap);
@@ -264,7 +266,7 @@ static int cmp_pick_count(const void *a, const void *b) {
 static void gather(em_search_pack_t *p, const pq_t *pq, cset_t *s) {
     int last = pq->n - 1;
     char buf[EM_TOK_MAX + 8];
-    for (int k = 0; k < pq->nm && k < MAXQ; k++) {
+    for (int k = 0; k < pq->nm && k < MAXW; k++) {
         int qi = pq->meaningful[k];
         const char *tok = pq->tok[qi];
         bool open = qi == last && !pq->ends_with_space;
@@ -852,7 +854,7 @@ int em_search(em_search_pack_t **packs, int npacks, const char *query, const em_
         for (uint32_t i = 0; i < s.n; i++) {
             cand_t *c = &s.c[i];
             float text = 0;
-            for (int k = 0; k < MAXQ; k++) text += c->w[k];
+            for (int k = 0; k < MAXW; k++) text += c->w[k];
             float imp = c->imp / 255.0f;
             float base = text * (0.4f + imp);
             float d = 0;
