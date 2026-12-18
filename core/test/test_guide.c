@@ -1,0 +1,83 @@
+// Guidance tests: maneuvers for random trips, a simulated drive along the
+// route (no false off-route, arrival at the end), and a detour that must be
+// detected.  usage: test_guide FILE.emrt [trips]
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "em_geo.h"
+#include "em_guide.h"
+#include "em_io.h"
+
+int main(int argc, char **argv) {
+    em_cache_init(8 << 20);
+    em_router_t *r = em_router_open(argv[1]);
+    if (!r) return 1;
+    int trips = argc > 2 ? atoi(argv[2]) : 50, done = 0, fails = 0, printed = 0;
+    srand(7);
+    uint32_t nn = em_router_node_count(r);
+    while (done < trips) {
+        em_node_t a, b;
+        em_router_node(r, rand() % nn, &a);
+        em_router_node(r, rand() % nn, &b);
+        em_snap_t sa, sb;
+        em_snap_opts_t o = {.heading = -1, .destination = true, .max_m = 300};
+        if (!em_router_snap(r, a.lat * 1e-7, a.lon * 1e-7, &o, &sa) || !em_router_snap(r, b.lat * 1e-7, b.lon * 1e-7, &o, &sb)) continue;
+        em_route_t rt;
+        if (!em_router_route(r, &sa, &sb, &rt) || rt.total_m < 800) { em_route_free(&rt); continue; }
+        em_guide_t g;
+        if (!em_guide_init(&g, r, &rt)) { fails++; continue; }
+        done++;
+        if (printed < 2) {
+            char d[32], t[32];
+            em_format_distance(g.route.total_m, d, sizeof d);
+            em_format_duration(g.route.total_s, t, sizeof t);
+            printf("Trip %d: %s, %s, %d maneuvers\n", done, d, t, g.nm);
+            for (int i = 0; i < g.nm; i++) {
+                em_format_distance(g.m[i].at_m, d, sizeof d);
+                printf("  %8s  %s%s%s\n", d, g.m[i].text, g.m[i].toward[0] ? " / " : "", g.m[i].toward);
+            }
+            printed++;
+        }
+        // drive it: a fix every ~15 m with a little noise
+        bool off = false;
+        float last_prog = -1;
+        em_guide_state_t st = {0};
+        for (uint32_t k = 0; k + 1 < g.route.n_pts; k++) {
+            double la0 = g.route.lat[k] * 1e-7, lo0 = g.route.lon[k] * 1e-7, la1 = g.route.lat[k + 1] * 1e-7, lo1 = g.route.lon[k + 1] * 1e-7;
+            double len = em_haversine_m(la0, lo0, la1, lo1);
+            float hd = (float)em_bearing(la0, lo0, la1, lo1);
+            for (double s = 0; s < len; s += 15) {
+                double f = s / len;
+                double la = la0 + (la1 - la0) * f + ((rand() % 100) - 50) * 4e-8, lo = lo0 + (lo1 - lo0) * f + ((rand() % 100) - 50) * 4e-8;
+                em_guide_update(&g, la, lo, hd, 13, &st);
+                if (st.off_route || st.progress_m + 50 < last_prog) {
+                    if (!off) printf("  trip %d: k=%u/%u off_route=%d prog %.0f (was %.0f) off_m %.0f\n", done, k, g.route.n_pts, st.off_route, st.progress_m, last_prog, g.off_m);
+                    off = true;
+                }
+                last_prog = st.progress_m;
+            }
+        }
+        em_guide_update(&g, g.route.lat[g.route.n_pts - 1] * 1e-7, g.route.lon[g.route.n_pts - 1] * 1e-7, -1, 0, &st);
+        if (off || !st.arrived) { fails++; printf("trip %d: off=%d arrived=%d\n", done, off, st.arrived); }
+        // detour: 150 m beside the midpoint must be flagged after 3 fixes
+        em_guide_t g2;
+        em_route_t rt2;
+        if (em_router_route(r, &sa, &sb, &rt2) && em_guide_init(&g2, r, &rt2)) {
+            uint32_t mid = g2.route.n_pts / 2;
+            for (uint32_t k = 0; k <= mid; k++) em_guide_update(&g2, g2.route.lat[k] * 1e-7, g2.route.lon[k] * 1e-7, -1, 10, &st);
+            double la = g2.route.lat[mid] * 1e-7 + 0.0014, lo = g2.route.lon[mid] * 1e-7;
+            // only test detours that really are away from every part of the route
+            double nearest = 1e9;
+            for (uint32_t k = 0; k < g2.route.n_pts; k++) {
+                double d = em_haversine_m(la, lo, g2.route.lat[k] * 1e-7, g2.route.lon[k] * 1e-7);
+                if (d < nearest) nearest = d;
+            }
+            for (int k = 0; k < 4; k++) em_guide_update(&g2, la, lo, -1, 10, &st);
+            if (nearest > 120 && !st.off_route) { fails++; printf("trip %d: detour not detected\n", done); }
+            em_guide_free(&g2);
+        }
+        em_guide_free(&g);
+    }
+    printf("%d trips, %d failures\n", done, fails);
+    return fails ? 1 : 0;
+}

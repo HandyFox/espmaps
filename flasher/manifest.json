@@ -1,0 +1,11 @@
+{
+  "name": "espmaps",
+  "version": "latest",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32-P4",
+      "parts": [{ "path": "espmaps-merged.bin", "offset": 0 }]
+    }
+  ]
+}

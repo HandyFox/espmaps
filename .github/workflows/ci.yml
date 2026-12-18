@@ -1,0 +1,114 @@
+name: Build and test
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  tests:
+    name: Core tests and simulator
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Data tools (Rust)
+        working-directory: tools
+        run: |
+          cargo test --release
+          cargo build --release
+
+      - name: Core library and tests
+        run: |
+          cmake -S core -B build/core -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/core -j
+          ./build/core/test_gps
+
+      - name: Routing tests on real OSM data (Andorra)
+        run: |
+          mkdir -p build/data
+          curl -sSfL -o build/data/andorra.osm.pbf https://raw.githubusercontent.com/graphhopper/graphhopper/master/core/files/andorra.osm.pbf
+          ./tools/target/release/em-route-build build/data/andorra.osm.pbf build/data/andorra.emrt --verify 2000 --tests build/data/andorra.tests 500
+          ./build/core/test_route build/data/andorra.emrt build/data/andorra.tests
+          ./build/core/test_guide build/data/andorra.emrt 40
+
+      - name: Simulator
+        run: |
+          cmake -S sim -B build/sim -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/sim -j --target espmaps-sim
+          mkdir -p build/simdata/route build/shots
+          cp build/data/andorra.emrt build/simdata/route/us.emrt
+          EM_FONTS=assets/fonts ./build/sim/espmaps-sim build/simdata sim/scripts/smoke.txt build/shots
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: simulator-screenshots
+          path: build/shots
+
+  firmware:
+    name: Firmware (ESP32-P4)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build with ESP-IDF
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.5.7
+          target: esp32p4
+          path: firmware
+          command: bash tools/build.sh
+      - name: Collect
+        run: |
+          mkdir -p out
+          cp firmware/build/espmaps-merged.bin out/
+          cp firmware/build/espmaps.bin firmware/build/bootloader/bootloader.bin firmware/build/partition_table/partition-table.bin out/
+          cp firmware/build/flasher_args.json out/ || true
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: out
+      - name: Release (tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" out/espmaps-merged.bin out/espmaps.bin out/bootloader.bin out/partition-table.bin \
+            --title "espmaps ${GITHUB_REF_NAME}" --notes "Firmware for the Waveshare ESP32-P4-WIFI6-Touch-LCD-7B. Flash espmaps-merged.bin at address 0x0, or use the web flasher." || \
+          gh release upload "${GITHUB_REF_NAME}" out/*.bin --clobber
+
+  pages:
+    name: Web flasher
+    if: github.ref == 'refs/heads/main'
+    needs: firmware
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware
+          path: fw
+      - name: Site
+        run: |
+          mkdir -p site
+          cp flasher/index.html flasher/manifest.json site/
+          cp fw/espmaps-merged.bin site/
+          echo "${GITHUB_SHA::7}" > site/version.txt
+      - uses: actions/configure-pages@v5
+        continue-on-error: true
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4
+        continue-on-error: true

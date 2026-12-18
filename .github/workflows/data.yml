@@ -1,0 +1,209 @@
+name: Map data
+
+# Builds everything the SD card needs and publishes it as a release:
+#   maps__XX.pmtiles     map tiles per state (from reflectmaps' data release)
+#   search__XX.emsx      search index per state (converted from reflectmaps)
+#   search__us-areas.emsx  cities, counties and ZIP codes nationwide
+#   route__us.emrt.NNN   the US car routing graph (built from OpenStreetMap)
+#   manifest.tsv         every file with its size and SHA-256
+# Files over 1 GiB are split into .000, .001, ... parts; the device reads them as one.
+on:
+  workflow_dispatch:
+    inputs:
+      states:
+        description: "States to build: all, or two-letter codes like dc,md,va"
+        default: all
+      reflectmaps_tag:
+        description: "reflectmaps data release to take map and search packs from"
+        default: data-20261114-7
+      routing:
+        description: "Build the US routing file (about 1-3 hours)"
+        type: boolean
+        default: true
+      osm_url:
+        description: "OpenStreetMap extract for routing"
+        default: https://download.geofabrik.de/north-america/us-latest.osm.pbf
+
+permissions:
+  contents: write
+
+env:
+  RM_REPO: HandyFox/reflectmaps
+  RM_TAG: ${{ inputs.reflectmaps_tag }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.p.outputs.tag }}
+      states: ${{ steps.p.outputs.states }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: p
+        run: |
+          tag="data-$(date -u +%Y%m%d)-${GITHUB_RUN_NUMBER}"
+          all=$(gh release view "$RM_TAG" -R "$RM_REPO" --json assets --jq '.assets[].name' | sed -n 's/^\([a-z][a-z]\)-map\.pmtiles$/\1/p' | sort -u)
+          if [ "${{ inputs.states }}" = "all" ]; then sel="$all"; else sel=$(echo "${{ inputs.states }}" | tr ',' '\n' | tr -d ' ' | tr 'A-Z' 'a-z'); fi
+          states=$(printf '%s\n' $sel | jq -R . | jq -cs .)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "states=$states" >> "$GITHUB_OUTPUT"
+          echo "Building $tag for: $states"
+          gh release create "$tag" --draft --title "Map data $tag" --notes "Building..." scripts/get-maps.sh scripts/get-maps.ps1
+
+  tools:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release
+        working-directory: tools
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tools
+          path: |
+            tools/target/release/em-route-build
+            tools/target/release/em-search-build
+
+  packs:
+    needs: [prepare, tools]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        state: ${{ fromJson(needs.prepare.outputs.states) }}
+    env:
+      ST: ${{ matrix.state }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: tools
+          path: bin
+      - name: Work space
+        run: |
+          chmod +x bin/*
+          sudo mkdir -p /mnt/w && sudo chown "$USER" /mnt/w
+      - name: Download from reflectmaps
+        working-directory: /mnt/w
+        run: |
+          gh release download "$RM_TAG" -R "$RM_REPO" -p "${ST}-map.pmtiles" -p "${ST}-search.tar.gz*" -D in
+          ls -la in
+      - name: Search index
+        working-directory: /mnt/w
+        run: |
+          mkdir -p idx out
+          cat $(ls in/${ST}-search.tar.gz* | sort) | tar xz -C idx
+          dir=$(find idx -name meta.json -printf '%h\n' | head -1)
+          "$GITHUB_WORKSPACE/bin/em-search-build" "$dir" "out/search__${ST}.emsx"
+          mv "in/${ST}-map.pmtiles" "out/maps__${ST}.pmtiles"
+      - name: Upload
+        working-directory: /mnt/w/out
+        run: bash "$GITHUB_WORKSPACE/scripts/ci-publish-files.sh" "$TAG" manifest-${ST}.tsv *
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manifest-${{ matrix.state }}
+          path: /mnt/w/out/manifest-${{ matrix.state }}.tsv
+
+  national:
+    needs: [prepare, tools]
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: tools
+          path: bin
+      - name: Cities, ZIP codes and the world overview
+        run: |
+          chmod +x bin/*
+          mkdir -p w/idx w/out
+          gh release download "$RM_TAG" -R "$RM_REPO" -p "us-areas.tar.gz" -p "world-base.pmtiles" -D w/in
+          tar xzf w/in/us-areas.tar.gz -C w/idx
+          dir=$(find w/idx -name meta.json -printf '%h\n' | head -1)
+          bin/em-search-build "$dir" w/out/search__us-areas.emsx
+          mv w/in/world-base.pmtiles w/out/maps__world.pmtiles
+      - name: Upload
+        working-directory: w/out
+        run: bash "$GITHUB_WORKSPACE/scripts/ci-publish-files.sh" "$TAG" manifest-national.tsv *
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manifest-national
+          path: w/out/manifest-national.tsv
+
+  routing:
+    if: ${{ inputs.routing }}
+    needs: [prepare, tools]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: tools
+          path: bin
+      - name: Space and swap
+        run: |
+          chmod +x bin/*
+          sudo mkdir -p /mnt/w && sudo chown "$USER" /mnt/w
+          sudo fallocate -l 12G /mnt/swapfile && sudo chmod 600 /mnt/swapfile && sudo mkswap /mnt/swapfile && sudo swapon /mnt/swapfile || true
+          df -h /mnt; free -g
+      - name: Download OpenStreetMap
+        working-directory: /mnt/w
+        run: curl -sSfL --retry 5 -o us.osm.pbf "${{ inputs.osm_url }}" && ls -la us.osm.pbf
+      - name: Build the routing graph
+        working-directory: /mnt/w
+        run: |
+          mkdir -p out
+          /usr/bin/time -v "$GITHUB_WORKSPACE/bin/em-route-build" us.osm.pbf out/route__us.emrt --min-component 50 --verify 300 2> >(tee build.log >&2)
+          rm -f us.osm.pbf
+      - name: Upload
+        working-directory: /mnt/w/out
+        run: bash "$GITHUB_WORKSPACE/scripts/ci-publish-files.sh" "$TAG" manifest-routing.tsv *
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manifest-routing
+          path: /mnt/w/out/manifest-routing.tsv
+
+  publish:
+    needs: [prepare, packs, national, routing]
+    if: ${{ always() && needs.national.result == 'success' && needs.packs.result != 'cancelled' }}
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: manifest-*
+          path: m
+          merge-multiple: true
+      - name: Manifest and notes
+        run: |
+          cat m/*.tsv | sort > manifest.tsv
+          gh release upload "$TAG" manifest.tsv --clobber
+          total=$(awk -F'\t' '{s+=$3} END {printf "%.1f", s/1e9}' manifest.tsv)
+          states=$(sed -n 's/^maps\/\([a-z][a-z]\)\.pmtiles.*/\1/p' manifest.tsv | sort -u | tr '\n' ' ')
+          routing="included"
+          grep -q '^route/' manifest.tsv || routing="not in this release (use an earlier release's route files)"
+          cat > notes.md <<EOF
+          SD card data for espmaps, about ${total} GB.
+
+          States: ${states}
+
+          Routing: ${routing}
+
+          Copy everything to the card with the download script (it puts each file in the right folder and checks it):
+
+          - Windows (PowerShell): \`powershell -ExecutionPolicy Bypass -File get-maps.ps1 E:\`
+          - macOS / Linux: \`bash get-maps.sh /Volumes/SDCARD\`
+
+          Map data © OpenStreetMap contributors (ODbL), Overture Maps Foundation, Protomaps, US Census Bureau.
+          EOF
+          sed -i 's/^          //' notes.md
+          gh release edit "$TAG" --draft=false --latest --notes-file notes.md

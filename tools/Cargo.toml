@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = ["em-route-build", "em-search-build"]
+
+[profile.release]
+opt-level = 3
+debug = false
+lto = "thin"
+codegen-units = 4

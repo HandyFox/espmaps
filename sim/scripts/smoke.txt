@@ -1,0 +1,25 @@
+# Starts the app with only a routing file (no maps) and walks through the main screens.
+camera 42.507 1.522 14
+wait
+shot empty_map
+fix 42.5063 1.5218 90 0
+follow
+wait
+shot gps
+searchbox
+wait
+shot search_empty
+back
+pin 42.5101 1.5370
+wait
+shot dropped_pin
+directions
+wait
+shot route
+start
+drive 20 25
+wait
+shot navigation
+night on
+wait
+shot night

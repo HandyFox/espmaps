@@ -1,0 +1,14 @@
+[package]
+name = "em-search-build"
+version = "0.1.0"
+edition = "2021"
+description = "Converts reflectmaps search packs (Tantivy) into compact espmaps search indexes"
+license = "Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+tantivy = "0.27"
+serde_json = "1"
+
+[build-dependencies]
+cc = "1"

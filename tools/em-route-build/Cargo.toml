@@ -1,0 +1,11 @@
+[package]
+name = "em-route-build"
+version = "0.1.0"
+edition = "2021"
+description = "Builds the espmaps routing file (car contraction hierarchy) from an OpenStreetMap PBF extract"
+license = "Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+osmpbf = "0.3"
+rayon = "1"

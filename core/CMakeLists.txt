@@ -1,0 +1,22 @@
+# Host build of the shared core (simulator and tests). The firmware builds
+# the same sources as an ESP-IDF component (firmware/components/core).
+cmake_minimum_required(VERSION 3.16)
+project(espmaps_core C)
+set(CMAKE_C_STANDARD 11)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers)
+file(GLOB CORE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/src/*.c)
+add_library(emcore STATIC ${CORE_SRC})
+target_include_directories(emcore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+find_package(Threads REQUIRED)
+target_link_libraries(emcore PUBLIC m Threads::Threads)
+
+enable_testing()
+file(GLOB TEST_SRC ${CMAKE_CURRENT_SOURCE_DIR}/test/test_*.c)
+foreach(t ${TEST_SRC})
+  get_filename_component(name ${t} NAME_WE)
+  add_executable(${name} ${t})
+  target_link_libraries(${name} emcore)
+endforeach()

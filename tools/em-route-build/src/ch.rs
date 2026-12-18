@@ -1,0 +1,338 @@
+//! Contraction hierarchy preprocessing.
+//!
+//! Nodes are contracted in rounds: each round picks an independent set of
+//! nodes with locally lowest priority and contracts them in parallel. A
+//! contracted node keeps its arcs to the nodes still in the graph (all of
+//! higher rank): those are its "up" arcs. Shortcuts remember the node they
+//! bypass, so the device unpacks a shortcut u->w via m by reading m's arcs:
+//! both halves (m<-u and m->w) are up arcs of m.
+
+use rayon::prelude::*;
+use std::cell::RefCell;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+pub const SHORTCUT: u32 = 1 << 31;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arc {
+    pub node: u32,
+    pub w: u32,
+    /// Original edge id, or `SHORTCUT | middle node`.
+    pub p: u32,
+}
+
+/// Up arcs of one node. `dir` 0 = forward (node -> head), 1 = backward
+/// (head -> node, stored at node for the backward search).
+pub struct UpArc {
+    pub node: u32,
+    pub dir: u8,
+    pub arc: Arc,
+}
+
+pub struct ChOut {
+    /// CSR over nodes: arcs of node v are `arcs[first[v]..first[v+1]]`, the
+    /// first `nfwd[v]` forward, the rest backward.
+    pub first: Vec<u32>,
+    pub nfwd: Vec<u16>,
+    pub nbwd: Vec<u16>,
+    pub arcs: Vec<Arc>,
+}
+
+struct Scratch {
+    dist: Vec<u32>,
+    touched: Vec<u32>,
+    heap: BinaryHeap<Reverse<(u32, u32)>>,
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Option<Scratch>> = const { RefCell::new(None) };
+}
+
+fn with_scratch<R>(n: usize, f: impl FnOnce(&mut Scratch) -> R) -> R {
+    SCRATCH.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.as_ref().map_or(true, |x| x.dist.len() != n) {
+            *s = Some(Scratch { dist: vec![u32::MAX; n], touched: Vec::new(), heap: BinaryHeap::new() });
+        }
+        f(s.as_mut().unwrap())
+    })
+}
+
+struct G {
+    out: Vec<Vec<Arc>>,
+    inn: Vec<Vec<Arc>>,
+    blocked: Vec<bool>, // nodes in the current batch
+}
+
+/// Shortcuts needed when `v` is removed: (u, w, weight).
+fn shortcuts_for(g: &G, v: u32, settle_limit: usize, n: usize) -> Vec<(u32, u32, u32)> {
+    let ins = &g.inn[v as usize];
+    let outs = &g.out[v as usize];
+    let mut res = Vec::new();
+    if ins.is_empty() || outs.is_empty() {
+        return res;
+    }
+    with_scratch(n, |s| {
+        for a in ins {
+            let u = a.node;
+            let mut max_via = 0u32;
+            let mut any = false;
+            for b in outs {
+                if b.node != u {
+                    max_via = max_via.max(a.w.saturating_add(b.w));
+                    any = true;
+                }
+            }
+            if !any {
+                continue;
+            }
+            // Dijkstra from u, not through v or the batch.
+            s.dist[u as usize] = 0;
+            s.touched.push(u);
+            s.heap.push(Reverse((0, u)));
+            let mut settled = 0usize;
+            while let Some(Reverse((d, x))) = s.heap.pop() {
+                if d > s.dist[x as usize] {
+                    continue;
+                }
+                if d > max_via || settled >= settle_limit {
+                    break;
+                }
+                settled += 1;
+                for c in &g.out[x as usize] {
+                    let y = c.node;
+                    if y == v || g.blocked[y as usize] {
+                        continue;
+                    }
+                    let nd = d.saturating_add(c.w);
+                    if nd < s.dist[y as usize] && nd <= max_via {
+                        if s.dist[y as usize] == u32::MAX {
+                            s.touched.push(y);
+                        }
+                        s.dist[y as usize] = nd;
+                        s.heap.push(Reverse((nd, y)));
+                    }
+                }
+            }
+            for b in outs {
+                if b.node == u {
+                    continue;
+                }
+                let via = a.w.saturating_add(b.w);
+                if s.dist[b.node as usize] > via {
+                    res.push((u, b.node, via));
+                }
+            }
+            for &t in &s.touched {
+                s.dist[t as usize] = u32::MAX;
+            }
+            s.touched.clear();
+            s.heap.clear();
+        }
+    });
+    res
+}
+
+fn insert_or_improve(list: &mut Vec<Arc>, node: u32, w: u32, p: u32) {
+    for a in list.iter_mut() {
+        if a.node == node {
+            if w < a.w {
+                a.w = w;
+                a.p = p;
+            }
+            return;
+        }
+    }
+    list.push(Arc { node, w, p });
+}
+
+#[inline]
+fn tie(v: u32) -> u32 {
+    v.wrapping_mul(2_654_435_761)
+}
+
+/// `arcs`: (from, to, weight, edge id). Parallel arcs are reduced to the
+/// cheapest.
+pub fn build(n: usize, arcs: &[(u32, u32, u32, u32)]) -> ChOut {
+    let t0 = std::time::Instant::now();
+    let mut g = G { out: vec![Vec::new(); n], inn: vec![Vec::new(); n], blocked: vec![false; n] };
+    for &(u, v, w, e) in arcs {
+        if u == v {
+            continue;
+        }
+        insert_or_improve(&mut g.out[u as usize], v, w, e);
+        insert_or_improve(&mut g.inn[v as usize], u, w, e);
+    }
+    let mut contracted = vec![false; n];
+    let mut deleted = vec![0u32; n];
+    let mut level = vec![0u32; n];
+    let prio_of = |g: &G, deleted: &[u32], level: &[u32], v: u32| -> i32 {
+        let sc = shortcuts_for(g, v, 60, n).len() as i32;
+        let removed = (g.inn[v as usize].len() + g.out[v as usize].len()) as i32;
+        2 * (sc - removed) + deleted[v as usize] as i32 + level[v as usize] as i32
+    };
+    let mut prio: Vec<i32> = (0..n as u32).into_par_iter().map(|v| prio_of(&g, &deleted, &level, v)).collect();
+    eprintln!("[ch] initial priorities ({:.1}s)", t0.elapsed().as_secs_f32());
+
+    let mut remaining: Vec<u32> = (0..n as u32).collect();
+    let mut up: Vec<UpArc> = Vec::with_capacity(arcs.len() * 2);
+    let mut rounds = 0usize;
+    let mut done = 0usize;
+    let mut next_report = n / 20;
+    while !remaining.is_empty() {
+        rounds += 1;
+        // Independent set: lower key than every neighbor.
+        let key = |v: u32| ((prio[v as usize] as i64) << 32) | tie(v) as i64;
+        let batch: Vec<u32> = remaining
+            .par_iter()
+            .copied()
+            .filter(|&v| {
+                let kv = key(v);
+                g.out[v as usize].iter().chain(g.inn[v as usize].iter()).all(|a| kv < key(a.node))
+            })
+            .collect();
+        for &v in &batch {
+            g.blocked[v as usize] = true;
+        }
+        let limit = if remaining.len() < 2000 { 2000 } else { 500 };
+        let results: Vec<(u32, Vec<(u32, u32, u32)>)> =
+            batch.par_iter().map(|&v| (v, shortcuts_for(&g, v, limit, n))).collect();
+        let mut touched_nb: Vec<u32> = Vec::new();
+        for (v, scs) in results {
+            let vu = v as usize;
+            let outs = std::mem::take(&mut g.out[vu]);
+            let ins = std::mem::take(&mut g.inn[vu]);
+            for a in &outs {
+                up.push(UpArc { node: v, dir: 0, arc: *a });
+                g.inn[a.node as usize].retain(|x| x.node != v);
+                touched_nb.push(a.node);
+            }
+            for a in &ins {
+                up.push(UpArc { node: v, dir: 1, arc: *a });
+                g.out[a.node as usize].retain(|x| x.node != v);
+                touched_nb.push(a.node);
+            }
+            for &x in outs.iter().chain(ins.iter()).map(|a| &a.node) {
+                deleted[x as usize] += 1;
+                level[x as usize] = level[x as usize].max(level[vu] + 1);
+            }
+            for (u, w, via) in scs {
+                insert_or_improve(&mut g.out[u as usize], w, via, SHORTCUT | v);
+                insert_or_improve(&mut g.inn[w as usize], u, via, SHORTCUT | v);
+            }
+            contracted[vu] = true;
+            g.blocked[vu] = false;
+        }
+        done += batch.len();
+        touched_nb.par_sort_unstable();
+        touched_nb.dedup();
+        let new_prio: Vec<(u32, i32)> = touched_nb
+            .par_iter()
+            .filter(|&&x| !contracted[x as usize])
+            .map(|&x| (x, prio_of(&g, &deleted, &level, x)))
+            .collect();
+        for (x, p) in new_prio {
+            prio[x as usize] = p;
+        }
+        remaining.retain(|&v| !contracted[v as usize]);
+        if done >= next_report {
+            eprintln!(
+                "[ch] {done}/{n} contracted, {} rounds, {} up arcs ({:.1}s)",
+                rounds,
+                up.len(),
+                t0.elapsed().as_secs_f32()
+            );
+            next_report += n / 20;
+        }
+    }
+    drop(g);
+    eprintln!("[ch] done: {rounds} rounds, {} up arcs ({:.1}s)", up.len(), t0.elapsed().as_secs_f32());
+
+    up.par_sort_unstable_by_key(|a| (a.node, a.dir, a.arc.node));
+    let mut first = vec![0u32; n + 1];
+    let mut nfwd = vec![0u16; n];
+    let mut nbwd = vec![0u16; n];
+    for a in &up {
+        first[a.node as usize + 1] += 1;
+        if a.dir == 0 {
+            nfwd[a.node as usize] += 1;
+        } else {
+            nbwd[a.node as usize] += 1;
+        }
+    }
+    for i in 0..n {
+        first[i + 1] += first[i];
+    }
+    let arcs: Vec<Arc> = up.into_iter().map(|a| a.arc).collect();
+    ChOut { first, nfwd, nbwd, arcs }
+}
+
+/// Bidirectional upward Dijkstra on the hierarchy (used to verify it).
+pub fn query(ch: &ChOut, s: u32, t: u32) -> Option<u32> {
+    use std::collections::HashMap;
+    let mut df: HashMap<u32, u32> = HashMap::new();
+    let mut db: HashMap<u32, u32> = HashMap::new();
+    let mut hf = BinaryHeap::new();
+    let mut hb = BinaryHeap::new();
+    df.insert(s, 0);
+    db.insert(t, 0);
+    hf.push(Reverse((0u32, s)));
+    hb.push(Reverse((0u32, t)));
+    let mut best = u32::MAX;
+    loop {
+        let mf = hf.peek().map_or(u32::MAX, |r: &Reverse<(u32, u32)>| r.0 .0);
+        let mb = hb.peek().map_or(u32::MAX, |r: &Reverse<(u32, u32)>| r.0 .0);
+        if mf.min(mb) >= best {
+            break;
+        }
+        let (heap, dist, other, fwd) = if mf <= mb { (&mut hf, &mut df, &db, true) } else { (&mut hb, &mut db, &df, false) };
+        let Reverse((d, x)) = heap.pop().unwrap();
+        if d > *dist.get(&x).unwrap_or(&u32::MAX) {
+            continue;
+        }
+        if let Some(&o) = other.get(&x) {
+            best = best.min(d.saturating_add(o));
+        }
+        let a0 = ch.first[x as usize] as usize;
+        let nf = ch.nfwd[x as usize] as usize;
+        let nb = ch.nbwd[x as usize] as usize;
+        let range = if fwd { a0..a0 + nf } else { a0 + nf..a0 + nf + nb };
+        for a in &ch.arcs[range] {
+            let nd = d.saturating_add(a.w);
+            if nd < *dist.get(&a.node).unwrap_or(&u32::MAX) {
+                dist.insert(a.node, nd);
+                heap.push(Reverse((nd, a.node)));
+            }
+        }
+    }
+    if best == u32::MAX {
+        None
+    } else {
+        Some(best)
+    }
+}
+
+/// Plain Dijkstra on the original arcs (reference for verification).
+pub fn dijkstra(n: usize, adj_first: &[u32], adj: &[(u32, u32)], s: u32, t: u32) -> Option<u32> {
+    let mut dist = vec![u32::MAX; n];
+    let mut heap = BinaryHeap::new();
+    dist[s as usize] = 0;
+    heap.push(Reverse((0u32, s)));
+    while let Some(Reverse((d, x))) = heap.pop() {
+        if x == t {
+            return Some(d);
+        }
+        if d > dist[x as usize] {
+            continue;
+        }
+        for &(y, w) in &adj[adj_first[x as usize] as usize..adj_first[x as usize + 1] as usize] {
+            let nd = d + w;
+            if nd < dist[y as usize] {
+                dist[y as usize] = nd;
+                heap.push(Reverse((nd, y)));
+            }
+        }
+    }
+    None
+}

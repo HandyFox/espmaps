@@ -1,0 +1,11 @@
+# build output
+build/
+tools/target/
+firmware/build/
+firmware/managed_components/
+firmware/dependencies.lock
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/components/fatfs/
+*.pyc
+.DS_Store
