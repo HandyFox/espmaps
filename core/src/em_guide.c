@@ -279,9 +279,12 @@ bool em_guide_init(em_guide_t *g, em_router_t *r, em_route_t *rt) {
             if ((xl && yl) || (xr && yr)) t2 = EM_M_UTURN;
             else if (x->type == EM_M_STRAIGHT) t2 = y->type;
             x->type = t2;
-            snprintf(x->road, sizeof x->road, "%s", y->road);
-            if (t2 == EM_M_STRAIGHT) snprintf(x->text, sizeof x->text, "Continue onto %s", y->road);
-            else if (y->road[0]) snprintf(x->text, sizeof x->text, "%s onto %s", verbs2[t2], y->road);
+            char road[sizeof x->road];
+            memcpy(road, y->road, sizeof road);
+            road[sizeof road - 1] = 0;
+            memcpy(x->road, road, sizeof road);
+            if (t2 == EM_M_STRAIGHT) snprintf(x->text, sizeof x->text, "Continue onto %s", road);
+            else if (road[0]) snprintf(x->text, sizeof x->text, "%s onto %s", verbs2[t2], road);
             else snprintf(x->text, sizeof x->text, "%s", verbs2[t2]);
             memmove(&g->m[i + 1], &g->m[i + 2], sizeof(em_maneuver_t) * (g->nm - i - 2));
             g->nm--;

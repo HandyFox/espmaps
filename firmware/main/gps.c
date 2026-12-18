@@ -69,7 +69,7 @@ static void ublox_set_baud(uint32_t b) {
 }
 
 // Counts NMEA sentence starts seen within `ms` milliseconds.
-static int listen(int ms, bool forward) {
+static int gps_listen(int ms, bool forward) {
     uint8_t buf[256];
     int sentences = 0;
     int64_t end = xTaskGetTickCount() + pdMS_TO_TICKS(ms);
@@ -94,7 +94,7 @@ static void gps_task(void *arg) {
                 for (unsigned i = 0; i < sizeof bauds / sizeof bauds[0]; i++) {
                     uart_set_baudrate(PORT, bauds[i]);
                     uart_flush_input(PORT);
-                    if (listen(1300, false) >= 2) {
+                    if (gps_listen(1300, false) >= 2) {
                         current = bauds[i];
                         found = true;
                         break;
@@ -109,7 +109,7 @@ static void gps_task(void *arg) {
                 vTaskDelay(pdMS_TO_TICKS(150));
                 uart_set_baudrate(PORT, 115200);
                 uart_flush_input(PORT);
-                if (listen(1500, false) >= 2) current = 115200;
+                if (gps_listen(1500, false) >= 2) current = 115200;
                 else uart_set_baudrate(PORT, current);
             }
         } else {
@@ -119,7 +119,7 @@ static void gps_task(void *arg) {
         // read until the receiver goes quiet
         int quiet = 0;
         while (quiet < 5) {
-            int s = listen(1000, true);
+            int s = gps_listen(1000, true);
             quiet = s == 0 ? quiet + 1 : 0;
         }
         ESP_LOGW(TAG, "GPS went quiet, searching again");

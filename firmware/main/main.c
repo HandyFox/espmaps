@@ -48,8 +48,13 @@ static bool mount_sd(void) {
         return false;
     }
     host.pwr_ctrl_handle = pwr;
-    sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
-    slot.width = 4;
+    // slot 0 uses the IO MUX pins (no pin numbers needed), like the board package
+    const sdmmc_slot_config_t slot = {
+        .cd = SDMMC_SLOT_NO_CD,
+        .wp = SDMMC_SLOT_NO_WP,
+        .width = 4,
+        .flags = 0,
+    };
     sdmmc_card_t *card = NULL;
     esp_err_t err = esp_vfs_fat_sdmmc_mount("/sdcard", &host, &slot, &mount_config, &card);
     if (err != ESP_OK) {
