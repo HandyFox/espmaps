@@ -1276,6 +1276,25 @@ void ui_create(void) {
     build_nav(scr);
     build_settings(scr);
     set_mode(M_BROWSE);
+    if (A.nmaps == 0 && A.nsearch == 0 && !A.router) {
+        // nothing on the card: say what to do
+        lv_obj_t *c = lv_obj_create(scr);
+        card(c);
+        lv_obj_set_size(c, 520, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_all(c, 24, 0);
+        lv_obj_center(c);
+        lv_obj_set_flex_flow(c, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_row(c, 10, 0);
+        label(c, F.m20, "No map data found", &st_text);
+        char msg[300];
+        snprintf(msg, sizeof msg,
+                 "Put the espmaps folder on the microSD card (%s). The download scripts are in the newest "
+                 "Map data release of the espmaps GitHub repository.",
+                 A.cfg.data_root);
+        lv_obj_t *l = label(c, F.r16, msg, &st_text2);
+        lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_WRAP);
+        lv_obj_set_width(l, LV_PCT(100));
+    }
 }
 
 void ui_apply_theme(void) {

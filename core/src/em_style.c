@@ -14,10 +14,10 @@ static void build(void) {
     day.grass = em_hex(0xD8EFCF);
     day.sand = em_hex(0xFAF2C7);
     day.hospital = em_hex(0xFCE7E4);
-    day.school = em_hex(0xF2EEE8);
+    day.school = em_hex(0xF0EEE6);
     day.industrial = em_hex(0xEDEAE6);
     day.commercial = em_hex(0xFAF5EE);
-    day.airport = em_hex(0xE8EAED);
+    day.airport = em_hex(0xE6EAEE);
     day.runway = em_hex(0xD9DCE1);
     day.cemetery = em_hex(0xD9ECD0);
     day.glacier = em_hex(0xFFFFFF);
