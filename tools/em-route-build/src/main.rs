@@ -108,6 +108,14 @@ fn main() -> Result<()> {
             arcs.push((e.to, e.from, e.time_ds, i as u32));
         }
     }
+    // Everything but the hierarchy goes to the file now; shapes are then freed.
+    let partial = write::write_static(&pos[1], &g)?;
+    let keep_edges = verify > 0 || tests.is_some();
+    let mut g = g;
+    g.geom = Vec::new();
+    if !keep_edges {
+        g.edges = Vec::new();
+    }
     let ch = ch::build(n, arcs);
 
     if verify > 0 || tests.is_some() {
@@ -162,7 +170,8 @@ fn main() -> Result<()> {
             }
         }
     }
-    write::write(&pos[1], &g, &ch)?;
+    drop(g.edges);
+    write::write_hierarchy(partial, &g.lat, &g.lon, &ch)?;
     eprintln!("[done] {:.1}s", t0.elapsed().as_secs_f32());
     Ok(())
 }

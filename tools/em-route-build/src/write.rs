@@ -39,7 +39,22 @@ struct Sections {
     off: [u64; 10],
 }
 
-pub fn write(path: &Path, g: &Graph, ch: &ChOut) -> Result<()> {
+/// The file after the first phase: everything except the hierarchy.
+pub struct Partial {
+    w: BufWriter<std::fs::File>,
+    pos: u64,
+    s: Sections,
+    adj_first: Vec<u32>,
+    n_edges: u32,
+    n_names: u32,
+    n_exits: u32,
+    ncells: u32,
+    n_adj: u32,
+}
+
+/// Phase 1 (before the hierarchy is built, so edges and shapes can be freed):
+/// edges, geometry, names, exits, snapping grid and adjacency.
+pub fn write_static(path: &Path, g: &Graph) -> Result<Partial> {
     let n = g.lat.len();
     let ne = g.edges.len();
     let f = std::fs::File::create(path)?;
@@ -225,12 +240,46 @@ pub fn write(path: &Path, g: &Graph, ch: &ChOut) -> Result<()> {
         put!(&b);
     }
     align8!();
+    let n_adj = adj.len() as u32;
+    drop(adj);
+    Ok(Partial {
+        w,
+        pos,
+        s,
+        adj_first,
+        n_edges: ne as u32,
+        n_names: g.names.len() as u32,
+        n_exits: g.exits.len() as u32,
+        ncells,
+        n_adj,
+    })
+}
+
+/// Phase 2: nodes and hierarchy arcs, then the header.
+pub fn write_hierarchy(p: Partial, lat: &[i32], lon: &[i32], ch: &ChOut) -> Result<()> {
+    let Partial { mut w, mut pos, mut s, adj_first, n_edges: ne, n_names, n_exits, ncells, n_adj } = p;
+    let n = lat.len();
+    let mut buf: Vec<u8> = Vec::with_capacity(24 * 4096);
+    macro_rules! put {
+        ($bytes:expr) => {{
+            let b: &[u8] = $bytes;
+            w.write_all(b)?;
+            pos += b.len() as u64;
+        }};
+    }
+    macro_rules! align8 {
+        () => {{
+            while pos % 8 != 0 {
+                put!(&[0u8]);
+            }
+        }};
+    }
 
     // Nodes.
     s.off[0] = pos;
     for v in 0..n {
-        buf.extend_from_slice(&g.lat[v].to_le_bytes());
-        buf.extend_from_slice(&g.lon[v].to_le_bytes());
+        buf.extend_from_slice(&lat[v].to_le_bytes());
+        buf.extend_from_slice(&lon[v].to_le_bytes());
         buf.extend_from_slice(&ch.first[v].to_le_bytes());
         buf.extend_from_slice(&adj_first[v].to_le_bytes());
         buf.extend_from_slice(&ch.nfwd[v].to_le_bytes());
@@ -264,21 +313,21 @@ pub fn write(path: &Path, g: &Graph, ch: &ChOut) -> Result<()> {
     // Header.
     let (mut min_lat, mut min_lon, mut max_lat, mut max_lon) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
     for v in 0..n {
-        min_lat = min_lat.min(g.lat[v]);
-        max_lat = max_lat.max(g.lat[v]);
-        min_lon = min_lon.min(g.lon[v]);
-        max_lon = max_lon.max(g.lon[v]);
+        min_lat = min_lat.min(lat[v]);
+        max_lat = max_lat.max(lat[v]);
+        min_lon = min_lon.min(lon[v]);
+        max_lon = max_lon.max(lon[v]);
     }
     let mut h = Vec::with_capacity(HEADER_SIZE as usize);
     h.extend_from_slice(MAGIC);
     h.extend_from_slice(&VERSION.to_le_bytes());
     h.extend_from_slice(&(n as u32).to_le_bytes());
     h.extend_from_slice(&(ch.arcs.len() as u32).to_le_bytes());
-    h.extend_from_slice(&(ne as u32).to_le_bytes());
-    h.extend_from_slice(&(g.names.len() as u32).to_le_bytes());
-    h.extend_from_slice(&(g.exits.len() as u32).to_le_bytes());
+    h.extend_from_slice(&ne.to_le_bytes());
+    h.extend_from_slice(&n_names.to_le_bytes());
+    h.extend_from_slice(&n_exits.to_le_bytes());
     h.extend_from_slice(&ncells.to_le_bytes());
-    h.extend_from_slice(&(adj.len() as u32).to_le_bytes());
+    h.extend_from_slice(&n_adj.to_le_bytes());
     h.extend_from_slice(&CELL_DIV.to_le_bytes());
     h.extend_from_slice(&[0u8; 8]); // 40..48 reserved
     for o in s.off {
