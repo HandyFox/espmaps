@@ -166,7 +166,7 @@ bool em_guide_init(em_guide_t *g, em_router_t *r, em_route_t *rt) {
         bool emit = false;
         bool a_round = a->e.flags & EM_F_ROUNDABOUT, b_round = b->e.flags & EM_F_ROUNDABOUT;
         if (getenv("EM_GUIDE_DEBUG"))
-            fprintf(stderr, "  j%u @%.0fm a=%s(%.0fm) b=%s(%.0fm) name=%s prev=%s ang=%.0f others=%d\n", i, R->dist[jp], a->street,
+            fprintf(stderr, "  j%u @%.0fm a=%s(%.0fm) b=%s(%.0fm) name=%s prev=%s ang=%.0f others=%d\n", (unsigned)i, R->dist[jp], a->street,
                     a->e.len_dm / 10.0, b->street, b->e.len_dm / 10.0, name, prev_name, ang, others);
         if (a_round && b_round) continue;  // inside a roundabout
         if (a_round && !b_round) {
