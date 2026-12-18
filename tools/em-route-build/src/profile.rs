@@ -174,15 +174,15 @@ pub fn evaluate(tags: &[(&str, &str)]) -> Option<WayInfo> {
     if !allowed {
         return None;
     }
-    if matches!(get(tags, "service"), Some("emergency_access")) {
+    // Parking lot aisles and driveways: shown on the map, left out of routing
+    // (destinations snap to the street, as in Google Maps; keeps the US graph small).
+    if matches!(get(tags, "service"), Some("emergency_access" | "parking_aisle" | "driveway" | "drive-through")) {
         return None;
     }
 
     let mut kph: f32 = default_kph;
     if class == CLASS_SERVICE {
         kph = match get(tags, "service") {
-            Some("parking_aisle") | Some("drive-through") => 10.0,
-            Some("driveway") => 12.0,
             Some("alley") => 15.0,
             _ => 22.0,
         };

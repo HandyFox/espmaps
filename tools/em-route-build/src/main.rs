@@ -54,7 +54,7 @@ fn main() -> Result<()> {
             }
         }
         let t = std::time::Instant::now();
-        let ch = ch::build(n, &arcs);
+        let ch = ch::build(n, arcs.clone());
         eprintln!("[bench] {} nodes, {} arcs in {:.1}s", n, ch.arcs.len(), t.elapsed().as_secs_f32());
         let mut bad = 0;
         for _ in 0..50 {
@@ -108,9 +108,18 @@ fn main() -> Result<()> {
             arcs.push((e.to, e.from, e.time_ds, i as u32));
         }
     }
-    let ch = ch::build(n, &arcs);
+    let ch = ch::build(n, arcs);
 
     if verify > 0 || tests.is_some() {
+        let mut arcs: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(g.edges.len() * 2);
+        for (i, e) in g.edges.iter().enumerate() {
+            if e.flags & profile::F_FWD != 0 {
+                arcs.push((e.from, e.to, e.time_ds, i as u32));
+            }
+            if e.flags & profile::F_BWD != 0 {
+                arcs.push((e.to, e.from, e.time_ds, i as u32));
+            }
+        }
         // Reference adjacency (cheapest arc per pair, like the hierarchy input).
         let mut sorted = arcs.clone();
         sorted.sort_unstable();
@@ -153,7 +162,6 @@ fn main() -> Result<()> {
             }
         }
     }
-    drop(arcs);
     write::write(&pos[1], &g, &ch)?;
     eprintln!("[done] {:.1}s", t0.elapsed().as_secs_f32());
     Ok(())

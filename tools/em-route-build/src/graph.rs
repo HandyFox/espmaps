@@ -17,7 +17,7 @@ pub struct Edge {
     pub class: u8,
     pub flags: u8,
     /// Interior shape points (1e-7 degrees), from `from` to `to`, excluding both ends.
-    pub geom_start: u64,
+    pub geom_start: u32,
     pub geom_len: u32,
 }
 
@@ -71,11 +71,7 @@ const MAX_GEOM: usize = 60_000;
 
 pub fn build(osm: OsmData, min_component: usize) -> Graph {
     let t0 = std::time::Instant::now();
-    let OsmData { ways, refs, node_ids, node_lat, node_lon, mut node_uses, names, exits } = osm;
-    // Node indexes for refs (refs hold OSM ids).
-    let ref_idx: Vec<u32> = refs.par_iter().map(|r| node_ids.binary_search(r).unwrap() as u32).collect();
-    drop(refs);
-    drop(node_ids);
+    let OsmData { ways, refs: ref_idx, node_lat, node_lon, mut node_uses, names, exits } = osm;
 
     // Ways cut by missing coordinates: the nodes on both sides become ends.
     for w in &ways {
@@ -182,7 +178,7 @@ pub fn build(osm: OsmData, min_component: usize) -> Graph {
                         name: w.name,
                         class: w.class,
                         flags: w.flags,
-                        geom_start: gstart as u64,
+                        geom_start: gstart as u32,
                         geom_len: (geom.len() - gstart) as u32,
                     });
                 } else {

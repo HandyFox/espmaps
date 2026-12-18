@@ -20,10 +20,8 @@ pub struct Way {
 
 pub struct OsmData {
     pub ways: Vec<Way>,
-    /// Node ids of all ways, back to back (`Way::start`, `Way::len`).
-    pub refs: Vec<i64>,
-    /// Sorted unique node ids used by the ways.
-    pub node_ids: Vec<i64>,
+    /// Nodes of all ways, back to back (`Way::start`, `Way::len`), as indexes into the node arrays.
+    pub refs: Vec<u32>,
     /// Coordinates of `node_ids` in 1e-7 degrees (lat, lon); i32::MIN if missing.
     pub node_lat: Vec<i32>,
     pub node_lon: Vec<i32>,
@@ -134,9 +132,11 @@ pub fn read(path: &Path) -> Result<OsmData> {
         i = j;
     }
     drop(sorted);
+    // OSM ids -> indexes (halves the memory of the way node lists)
+    let refs: Vec<u32> = refs.par_iter().map(|r| node_ids.binary_search(r).unwrap() as u32).collect();
     for w in &ways {
         for &end in [refs[w.start], refs[w.start + w.len as usize - 1]].iter() {
-            let k = node_ids.binary_search(&end).unwrap();
+            let k = end as usize;
             node_uses[k] = node_uses[k].saturating_add(1).max(2);
         }
     }
@@ -212,5 +212,6 @@ pub fn read(path: &Path) -> Result<OsmData> {
         exits.len(),
         t0.elapsed().as_secs_f32()
     );
-    Ok(OsmData { ways, refs, node_ids, node_lat, node_lon, node_uses, names: interner.list, exits })
+    drop(node_ids);
+    Ok(OsmData { ways, refs, node_lat, node_lon, node_uses, names: interner.list, exits })
 }

@@ -22,14 +22,6 @@ pub struct Arc {
     pub p: u32,
 }
 
-/// Up arcs of one node. `dir` 0 = forward (node -> head), 1 = backward
-/// (head -> node, stored at node for the backward search).
-pub struct UpArc {
-    pub node: u32,
-    pub dir: u8,
-    pub arc: Arc,
-}
-
 pub struct ChOut {
     /// CSR over nodes: arcs of node v are `arcs[first[v]..first[v+1]]`, the
     /// first `nfwd[v]` forward, the rest backward.
@@ -153,17 +145,19 @@ fn tie(v: u32) -> u32 {
 }
 
 /// `arcs`: (from, to, weight, edge id). Parallel arcs are reduced to the
-/// cheapest.
-pub fn build(n: usize, arcs: &[(u32, u32, u32, u32)]) -> ChOut {
+/// cheapest. A contracted node keeps its remaining lists: they are exactly
+/// its up arcs, so no second copy is needed (memory matters for the US).
+pub fn build(n: usize, arcs: Vec<(u32, u32, u32, u32)>) -> ChOut {
     let t0 = std::time::Instant::now();
     let mut g = G { out: vec![Vec::new(); n], inn: vec![Vec::new(); n], blocked: vec![false; n] };
-    for &(u, v, w, e) in arcs {
+    for &(u, v, w, e) in &arcs {
         if u == v {
             continue;
         }
         insert_or_improve(&mut g.out[u as usize], v, w, e);
         insert_or_improve(&mut g.inn[v as usize], u, w, e);
     }
+    drop(arcs);
     let mut contracted = vec![false; n];
     let mut deleted = vec![0u32; n];
     let mut level = vec![0u32; n];
@@ -176,7 +170,7 @@ pub fn build(n: usize, arcs: &[(u32, u32, u32, u32)]) -> ChOut {
     eprintln!("[ch] initial priorities ({:.1}s)", t0.elapsed().as_secs_f32());
 
     let mut remaining: Vec<u32> = (0..n as u32).collect();
-    let mut up: Vec<UpArc> = Vec::with_capacity(arcs.len() * 2);
+    let mut up_count = 0usize;
     let mut rounds = 0usize;
     let mut done = 0usize;
     let mut next_report = n / 20;
@@ -201,15 +195,17 @@ pub fn build(n: usize, arcs: &[(u32, u32, u32, u32)]) -> ChOut {
         let mut touched_nb: Vec<u32> = Vec::new();
         for (v, scs) in results {
             let vu = v as usize;
-            let outs = std::mem::take(&mut g.out[vu]);
-            let ins = std::mem::take(&mut g.inn[vu]);
+            // v's lists stay as they are: its up arcs
+            let outs = g.out[vu].clone();
+            let ins = g.inn[vu].clone();
+            up_count += outs.len() + ins.len();
+            g.out[vu].shrink_to_fit();
+            g.inn[vu].shrink_to_fit();
             for a in &outs {
-                up.push(UpArc { node: v, dir: 0, arc: *a });
                 g.inn[a.node as usize].retain(|x| x.node != v);
                 touched_nb.push(a.node);
             }
             for a in &ins {
-                up.push(UpArc { node: v, dir: 1, arc: *a });
                 g.out[a.node as usize].retain(|x| x.node != v);
                 touched_nb.push(a.node);
             }
@@ -240,31 +236,29 @@ pub fn build(n: usize, arcs: &[(u32, u32, u32, u32)]) -> ChOut {
             eprintln!(
                 "[ch] {done}/{n} contracted, {} rounds, {} up arcs ({:.1}s)",
                 rounds,
-                up.len(),
+                up_count,
                 t0.elapsed().as_secs_f32()
             );
             next_report += n / 20;
         }
     }
-    drop(g);
-    eprintln!("[ch] done: {rounds} rounds, {} up arcs ({:.1}s)", up.len(), t0.elapsed().as_secs_f32());
-
-    up.par_sort_unstable_by_key(|a| (a.node, a.dir, a.arc.node));
+    eprintln!("[ch] done: {rounds} rounds, {} up arcs ({:.1}s)", up_count, t0.elapsed().as_secs_f32());
     let mut first = vec![0u32; n + 1];
     let mut nfwd = vec![0u16; n];
     let mut nbwd = vec![0u16; n];
-    for a in &up {
-        first[a.node as usize + 1] += 1;
-        if a.dir == 0 {
-            nfwd[a.node as usize] += 1;
-        } else {
-            nbwd[a.node as usize] += 1;
-        }
+    let mut arcs: Vec<Arc> = Vec::with_capacity(up_count);
+    for v in 0..n {
+        let mut o = std::mem::take(&mut g.out[v]);
+        let mut i = std::mem::take(&mut g.inn[v]);
+        o.sort_unstable_by_key(|a| a.node);
+        i.sort_unstable_by_key(|a| a.node);
+        nfwd[v] = o.len().min(u16::MAX as usize) as u16;
+        nbwd[v] = i.len().min(u16::MAX as usize) as u16;
+        arcs.extend_from_slice(&o[..nfwd[v] as usize]);
+        arcs.extend_from_slice(&i[..nbwd[v] as usize]);
+        first[v + 1] = arcs.len() as u32;
     }
-    for i in 0..n {
-        first[i + 1] += first[i];
-    }
-    let arcs: Vec<Arc> = up.into_iter().map(|a| a.arc).collect();
+    drop(g);
     ChOut { first, nfwd, nbwd, arcs }
 }
 
