@@ -155,7 +155,14 @@ jobs:
           df -h /mnt; free -g
       - name: Download OpenStreetMap
         working-directory: /mnt/w
-        run: curl -sSfL --retry 5 -o us.osm.pbf "${{ inputs.osm_url }}" && ls -la us.osm.pbf
+        timeout-minutes: 180
+        run: |
+          # Resume after drops; give up on a stalled connection instead of hanging.
+          for i in 1 2 3 4 5 6; do
+            curl -sSfL -C - --speed-limit 200000 --speed-time 120 -o us.osm.pbf "${{ inputs.osm_url }}" && break
+            echo "download interrupted, resuming ($i)"; sleep 10
+          done
+          ls -la us.osm.pbf
       - name: Build the routing graph
         working-directory: /mnt/w
         run: |
