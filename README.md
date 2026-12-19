@@ -99,6 +99,20 @@ espmaps/
 
 Large files are split into 1 GB parts; the device reads them as one file.
 
+## Troubleshooting
+
+- **"No map data found"**: the card needs an `espmaps` folder at its top
+  level with `maps/`, `search/` and `route/` inside (the download script makes it).
+- **"Looking for GPS..." stays**: check TX/RX aren't swapped and the module
+  has power; the serial log (USB-to-UART port, 115200 baud) prints
+  `no GPS data on GPIOx` while it searches. Indoors, a first fix can take a
+  minute or more.
+- **Card not detected**: use exFAT or FAT32 (not NTFS). Cards over 32 GB
+  come exFAT from the factory, which works.
+- **Status**: the app runs in the simulator and in CI on real map data; the
+  firmware builds for the ESP32-P4, but hasn't been run on the board yet.
+  Please report what you see on the hardware.
+
 ## How the data is made
 
 Everything is built on GitHub's free runners by the **Map data** workflow
