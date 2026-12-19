@@ -236,6 +236,30 @@ static void run_job(job_t *j) {
         int np = packs_near(j->lat, j->lon, packs);
         em_query_opts_t o = {.has_near = true, .near_lat = j->lat, .near_lon = j->lon, .limit = MAX_RESULTS};
         j->nresults = em_search(packs, np, j->text, &o, j->results, MAX_RESULTS);
+        // Nothing nearby matches every word ("golden gate bridge" from DC): look in
+        // every state, list the complete matches first, then the nearby partial ones.
+        bool complete = false;
+        for (int i = 0; i < j->nresults && i < 5; i++)
+            if (j->results[i].complete) complete = true;
+        if (!complete && !A.search_all && np < A.nsearch) {
+            static em_hit_t far[MAX_RESULTS];
+            int nf = em_search(A.search, A.nsearch, j->text, &o, far, MAX_RESULTS);
+            static em_hit_t merged[MAX_RESULTS];
+            int nm = 0;
+            for (int i = 0; i < nf && nm < MAX_RESULTS; i++)
+                if (far[i].complete) merged[nm++] = far[i];
+            if (nm > 0) {
+                for (int i = 0; i < j->nresults && nm < MAX_RESULTS; i++) {
+                    bool dup = false;
+                    for (int k = 0; k < nm && !dup; k++)
+                        dup = merged[k].lat == j->results[i].lat && merged[k].lon == j->results[i].lon &&
+                              strcmp(merged[k].name, j->results[i].name) == 0;
+                    if (!dup) merged[nm++] = j->results[i];
+                }
+                memcpy(j->results, merged, sizeof(em_hit_t) * nm);
+                j->nresults = nm;
+            }
+        }
     } else if (j->type == JOB_ROUTE) {
         j->ok = false;
         if (!A.router) {

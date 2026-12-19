@@ -518,7 +518,7 @@ static lv_obj_t *result_row(lv_obj_t *list, const em_hit_t *h, intptr_t idx, boo
     lv_obj_center(ic);
     lv_obj_t *t = label(row, F.m16, h->name, &st_text);
     lv_label_set_long_mode(t, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_width(t, PANEL_W - 140);
+    lv_obj_set_size(t, PANEL_W - 140, lv_font_get_line_height(F.m16));  // one line, "..." when longer
     lv_obj_align(t, LV_ALIGN_TOP_LEFT, 50, 0);
     char sub[200];
     char cat[48];
@@ -530,6 +530,10 @@ static lv_obj_t *result_row(lv_obj_t *list, const em_hit_t *h, intptr_t idx, boo
     lv_obj_t *s = label(row, F.r14, sub, &st_text2);
     lv_label_set_long_mode(s, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_width(s, PANEL_W - 140);
+    lv_point_t sz;
+    lv_text_get_size(&sz, sub, F.r14, 0, 0, PANEL_W - 140, LV_TEXT_FLAG_NONE);
+    if (sz.y > 2 * lv_font_get_line_height(F.r14))
+        lv_obj_set_height(s, 2 * lv_font_get_line_height(F.r14));  // at most two lines
     lv_obj_align(s, LV_ALIGN_TOP_LEFT, 50, 22);
     if (!recent) {
         double lat, lon;
@@ -698,20 +702,7 @@ static void on_start_now(lv_event_t *e) {
 
 // ------------------------------------------------------------------ route preview
 
-static const char *via_road(const em_guide_t *g) {
-    // the road with the longest stretch between maneuvers
-    static char best[72];
-    float bestlen = 0;
-    best[0] = 0;
-    for (int i = 0; i + 1 < g->nm; i++) {
-        float len = g->m[i + 1].at_m - g->m[i].at_m;
-        if (g->m[i].road[0] && len > bestlen) {
-            bestlen = len;
-            snprintf(best, sizeof best, "%s", g->m[i].road);
-        }
-    }
-    return best;
-}
+static const char *via_road(const em_guide_t *g) { return g->via; }
 
 void ui_route_ready(job_t *j) {
     if (mode != M_ROUTE) {

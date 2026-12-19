@@ -109,6 +109,13 @@ Large files are split into 1 GB parts; the device reads them as one file.
   minute or more.
 - **Card not detected**: use exFAT or FAT32 (not NTFS). Cards over 32 GB
   come exFAT from the factory, which works.
+- **Search finds a far-away place only when you type its full name**: search
+  looks near you first. When nothing nearby matches every word (say,
+  "golden gate bridge" from Washington), it searches every state and lists
+  the complete matches first. Add the city ("joe's pizza brooklyn") to be sure.
+- **Route times**: on the board, expect about 1 second for a route across town
+  and roughly 10 seconds for one across the country (most of that is reading
+  the SD card). Alaska and Hawaii route only within themselves.
 - **Status**: the app runs in the simulator and in CI on real map data; the
   firmware builds for the ESP32-P4, but hasn't been run on the board yet.
   Please report what you see on the hardware.

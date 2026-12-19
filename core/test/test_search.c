@@ -92,8 +92,8 @@ int main(int argc, char **argv) {
         int n = em_search(packs, np, argv[i], &o, hits, 8);
         printf("\"%s\" (%.1f ms)\n", argv[i], now_ms() - t0);
         for (int k = 0; k < n; k++)
-            printf("  %d. [%s] %s | %s | %s (%.2f km)%s score %.3f\n", k + 1, em_kind_label(hits[k].kind), hits[k].name,
-                   hits[k].label, hits[k].category, hits[k].distance_km, hits[k].approximate ? " ~" : "", hits[k].score);
+            printf("  %d. [%s] %s | %s | %s (%.2f km)%s score %.3f imp %.2f%s\n", k + 1, em_kind_label(hits[k].kind), hits[k].name,
+                   hits[k].label, hits[k].category, hits[k].distance_km, hits[k].approximate ? " ~" : "", hits[k].score, hits[k].importance, hits[k].complete ? " COMPLETE" : "");
     }
     return 0;
 }

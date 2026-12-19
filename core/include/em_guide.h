@@ -46,6 +46,7 @@ typedef struct {
     em_route_t route;
     em_maneuver_t *m;
     int nm;
+    char via[72];      // the road covering most of the route ("I-80", "Main Street")
     float *cum_s;      // travel time at each shape point
     // progress
     uint32_t seg;       // current shape segment

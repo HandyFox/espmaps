@@ -35,6 +35,7 @@ typedef struct {
     char number[16];
     uint8_t kind;
     bool approximate;  // estimated position (house number not in the data)
+    bool complete;     // every query word matched
     double lat, lon;
     float distance_km;  // from the reference point (if given)
     float score;

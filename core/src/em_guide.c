@@ -83,6 +83,56 @@ static int other_options(em_router_t *r, uint32_t node, uint32_t a, uint32_t b, 
     return cnt;
 }
 
+// The road that covers the most distance: freeways by their first number
+// ("I-80" for "I-80;US-30"), other roads by name.
+static void main_road(const leg_t *L, uint32_t n, char *out, int len) {
+    typedef struct { char key[72]; float m; } acc_t;
+    int cap = 256, na = 0;
+    acc_t *a = malloc(sizeof(acc_t) * cap);
+    out[0] = 0;
+    if (!a) return;
+    char run[72] = "";
+    float run_m = 0;
+    for (uint32_t i = 0; i <= n; i++) {
+        char key[72] = "";
+        if (i < n) {
+            road_name(&L[i], key, sizeof key);
+            char *semi = strchr(key, ';');
+            if (semi) *semi = 0;
+        }
+        if (i < n && strcmp(key, run) == 0) {
+            run_m += L[i].e.len_dm * 0.1f;
+            continue;
+        }
+        if (run[0] && run_m > 0) {
+            int k = 0;
+            while (k < na && strcmp(a[k].key, run) != 0) k++;
+            if (k == na) {
+                if (na == cap) {
+                    acc_t *b = realloc(a, sizeof(acc_t) * cap * 2);
+                    if (!b) break;
+                    a = b;
+                    cap *= 2;
+                }
+                snprintf(a[na].key, sizeof a[na].key, "%s", run);
+                a[na++].m = 0;
+            }
+            a[k].m += run_m;
+        }
+        if (i < n) {
+            snprintf(run, sizeof run, "%s", key);
+            run_m = L[i].e.len_dm * 0.1f;
+        }
+    }
+    float best = 0;
+    for (int k = 0; k < na; k++)
+        if (a[k].m > best) {
+            best = a[k].m;
+            snprintf(out, len, "%s", a[k].key);
+        }
+    free(a);
+}
+
 bool em_guide_init(em_guide_t *g, em_router_t *r, em_route_t *rt) {
     memset(g, 0, sizeof *g);
     g->route = *rt;
@@ -299,6 +349,7 @@ bool em_guide_init(em_guide_t *g, em_router_t *r, em_route_t *rt) {
     m->at_m = R->dist[R->n_pts - 1];
     m->at_s = g->cum_s[R->n_pts - 1];
     snprintf(m->text, sizeof m->text, "Arrive at your destination");
+    main_road(L, n, g->via, sizeof g->via);
     free(L);
     g->next = g->nm > 1 ? 1 : 0;
     return true;

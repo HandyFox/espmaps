@@ -18,6 +18,7 @@
 #define CLOSE 40          // ... and by closeness (4 km), for category searches
 #define STREETS 12        // ... best streets (house numbers are looked up on them)
 #define AREAS 12          // ... best cities, ZIP codes, counties (distance matters little)
+#define FULL 12           // ... best matches of every query word, near or far
 #define MAX_POST_EXACT 60000
 #define MAX_POST_ALT 15000
 #define PREFIX_SCAN 4000
@@ -753,6 +754,7 @@ static void rerank(xhit_t *hits, int n, const pq_t *pq, const em_query_opts_t *o
         if (h->h.kind == EM_K_PLACE && !isdigit((unsigned char)h->h.label[0])) score *= 0.8f;
         if (cov < 0.6f) score = 0;
         h->h.score = score;
+        h->h.complete = cov >= 0.97f;
     }
     free(mc);
 }
@@ -834,6 +836,7 @@ int em_search(em_search_pack_t **packs, int npacks, const char *query, const em_
         out[0].lat = clat;
         out[0].lon = clon;
         out[0].score = 1;
+        out[0].complete = true;
         out[0].pack = -1;
         return 1;
     }
@@ -841,8 +844,9 @@ int em_search(em_search_pack_t **packs, int npacks, const char *query, const em_
     parse_query(query, &pq);
     if (pq.n == 0) return 0;
 
-    top_t wide[WIDE], close[CLOSE], streets[STREETS], areas[AREAS];
-    int nw = 0, nc = 0, ns = 0, nar = 0;
+    top_t wide[WIDE], close[CLOSE], streets[STREETS], areas[AREAS], full[FULL];
+    int nw = 0, nc = 0, ns = 0, nar = 0, nfu = 0;
+    int nwords = pq.nm < MAXW ? pq.nm : MAXW;
     for (int pi = 0; pi < npacks; pi++) {
         em_search_pack_t *p = packs[pi];
         if (!p) continue;
@@ -869,6 +873,10 @@ int em_search(em_search_pack_t **packs, int npacks, const char *query, const em_
             if (c->kind == EM_K_STREET) top_push(streets, &ns, STREETS, (top_t){text / (1.0f + d / 60.0f), (int16_t)pi, c->rec});
             if (is_area(c->kind))
                 top_push(areas, &nar, AREAS, (top_t){text * (0.3f + 1.2f * imp * imp) / (1.0f + d / 1500.0f), (int16_t)pi, c->rec});
+            bool all_words = nwords > 0;
+            for (int k = 0; k < nwords && all_words; k++)
+                if (c->w[k] <= 0) all_words = false;
+            if (all_words) top_push(full, &nfu, FULL, (top_t){base / (1.0f + d / 3000.0f), (int16_t)pi, c->rec});
         }
         cset_free(&s);
     }
@@ -876,11 +884,11 @@ int em_search(em_search_pack_t **packs, int npacks, const char *query, const em_
     // Read the candidates.
     xhit_t *hits = NULL;
     int nh = 0, cap = 0;
-    top_t all[WIDE + CLOSE + STREETS + AREAS];
+    top_t all[WIDE + CLOSE + STREETS + AREAS + FULL];
     int na = 0;
-    const top_t *lists[4] = {wide, close, streets, areas};
-    int counts[4] = {nw, nc, ns, nar};
-    for (int l = 0; l < 4; l++) {
+    const top_t *lists[5] = {wide, close, streets, areas, full};
+    int counts[5] = {nw, nc, ns, nar, nfu};
+    for (int l = 0; l < 5; l++) {
         for (int i = 0; i < counts[l]; i++) {
             bool dup = false;
             for (int j = 0; j < na && !dup; j++)
