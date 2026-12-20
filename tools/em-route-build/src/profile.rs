@@ -35,6 +35,27 @@ pub struct WayInfo {
     pub name: String,
     pub reference: String,
     pub destination: String,
+    /// Posted speed limit in mph per direction of the way (0 = not tagged).
+    pub limit_fwd: u8,
+    pub limit_bwd: u8,
+    /// turn:lanes per direction of the way ("left|through|through;right"), empty if not tagged.
+    pub lanes_fwd: String,
+    pub lanes_bwd: String,
+}
+
+/// Speed limit for display: km/h -> mph, rounded to whole mph.
+fn limit_mph(v: Option<&str>) -> u8 {
+    v.and_then(parse_maxspeed).map_or(0, |k| (k / 1.609_344).round().clamp(0.0, 120.0) as u8)
+}
+
+/// Keeps only the lane values the device understands, lower case, no spaces.
+fn clean_lanes(v: Option<&str>) -> String {
+    let Some(v) = v else { return String::new() };
+    let v = v.trim().to_ascii_lowercase().replace(' ', "");
+    if v.is_empty() || v.len() > 120 || v.split('|').count() > 12 {
+        return String::new();
+    }
+    v
 }
 
 fn get<'a>(tags: &'a [(&'a str, &'a str)], k: &str) -> Option<&'a str> {
@@ -226,6 +247,22 @@ pub fn evaluate(tags: &[(&str, &str)]) -> Option<WayInfo> {
         flags |= F_BRIDGE;
     }
 
+    // Posted limits and lanes, per direction of the way.
+    let both = limit_mph(get(tags, "maxspeed"));
+    let lf = limit_mph(get(tags, "maxspeed:forward"));
+    let lb = limit_mph(get(tags, "maxspeed:backward"));
+    w.limit_fwd = if lf > 0 { lf } else { both };
+    w.limit_bwd = if lb > 0 { lb } else { both };
+    let oneway_dir = flags & (F_FWD | F_BWD);
+    if oneway_dir == F_FWD {
+        w.lanes_fwd = clean_lanes(get(tags, "turn:lanes").or(get(tags, "turn:lanes:forward")));
+    } else if oneway_dir == F_BWD {
+        w.lanes_bwd = clean_lanes(get(tags, "turn:lanes").or(get(tags, "turn:lanes:backward")));
+    } else {
+        w.lanes_fwd = clean_lanes(get(tags, "turn:lanes:forward"));
+        w.lanes_bwd = clean_lanes(get(tags, "turn:lanes:backward"));
+    }
+
     w.class = class;
     w.flags = flags;
     w.speed_kph = kph;
@@ -258,6 +295,13 @@ mod tests {
         assert_eq!(parse_maxspeed("none"), None);
         assert_eq!(parse_duration("PT1H30M"), Some(5400.0));
         assert_eq!(parse_duration("01:30"), Some(5400.0));
+        let w = evaluate(&[("highway", "primary"), ("maxspeed", "45 mph"), ("oneway", "yes"), ("turn:lanes", "left|through|through;right")]).unwrap();
+        assert_eq!((w.limit_fwd, w.limit_bwd), (45, 45));
+        assert_eq!(w.lanes_fwd, "left|through|through;right");
+        assert!(w.lanes_bwd.is_empty());
+        let w = evaluate(&[("highway", "secondary"), ("maxspeed:forward", "35 mph"), ("maxspeed", "40 mph"), ("turn:lanes:backward", "left|")]).unwrap();
+        assert_eq!((w.limit_fwd, w.limit_bwd), (35, 40));
+        assert_eq!(w.lanes_bwd, "left|");
     }
 
     #[test]

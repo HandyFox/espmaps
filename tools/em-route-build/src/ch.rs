@@ -6,6 +6,11 @@
 //! higher rank): those are its "up" arcs. Shortcuts remember the node they
 //! bypass, so the device unpacks a shortcut u->w via m by reading m's arcs:
 //! both halves (m<-u and m->w) are up arcs of m.
+//!
+//! Avoid options: every arc carries the toll / ferry / highway bits of the
+//! roads it covers. A witness path only counts if it uses no flag the
+//! shortcut doesn't have, so skipping flagged arcs at query time still finds
+//! the exact best route without those roads.
 
 use rayon::prelude::*;
 use std::cell::RefCell;
@@ -13,12 +18,22 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 pub const SHORTCUT: u32 = 1 << 31;
+pub const FLAG_SHIFT: u32 = 28;
+pub const ID_MASK: u32 = (1 << FLAG_SHIFT) - 1;
+pub const AF_TOLL: u32 = 1;
+pub const AF_FERRY: u32 = 2;
+pub const AF_HIGHWAY: u32 = 4;
+
+#[inline]
+pub fn aflags(p: u32) -> u32 {
+    (p >> FLAG_SHIFT) & 7
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Arc {
     pub node: u32,
     pub w: u32,
-    /// Original edge id, or `SHORTCUT | middle node`.
+    /// Original edge id, or `SHORTCUT | middle node`; avoid flags in bits 28..30.
     pub p: u32,
 }
 
@@ -57,8 +72,8 @@ struct G {
     blocked: Vec<bool>, // nodes in the current batch
 }
 
-/// Shortcuts needed when `v` is removed: (u, w, weight).
-fn shortcuts_for(g: &G, v: u32, settle_limit: usize, n: usize) -> Vec<(u32, u32, u32)> {
+/// Shortcuts needed when `v` is removed: (u, w, weight, flags).
+fn shortcuts_for(g: &G, v: u32, settle_limit: usize, n: usize) -> Vec<(u32, u32, u32, u32)> {
     let ins = &g.inn[v as usize];
     let outs = &g.out[v as usize];
     let mut res = Vec::new();
@@ -68,73 +83,89 @@ fn shortcuts_for(g: &G, v: u32, settle_limit: usize, n: usize) -> Vec<(u32, u32,
     with_scratch(n, |s| {
         for a in ins {
             let u = a.node;
-            let mut max_via = 0u32;
-            let mut any = false;
+            let fa = aflags(a.p);
+            // One witness search per distinct flag set of the paths u -> v -> w.
+            let mut groups: [u32; 8] = [0; 8]; // max via weight per flag set (0 = unused)
+            let mut used = [false; 8];
             for b in outs {
                 if b.node != u {
-                    max_via = max_via.max(a.w.saturating_add(b.w));
-                    any = true;
+                    let f = (fa | aflags(b.p)) as usize;
+                    groups[f] = groups[f].max(a.w.saturating_add(b.w));
+                    used[f] = true;
                 }
             }
-            if !any {
-                continue;
-            }
-            // Dijkstra from u, not through v or the batch.
-            s.dist[u as usize] = 0;
-            s.touched.push(u);
-            s.heap.push(Reverse((0, u)));
-            let mut settled = 0usize;
-            while let Some(Reverse((d, x))) = s.heap.pop() {
-                if d > s.dist[x as usize] {
+            for f in 0..8u32 {
+                if !used[f as usize] {
                     continue;
                 }
-                if d > max_via || settled >= settle_limit {
-                    break;
-                }
-                settled += 1;
-                for c in &g.out[x as usize] {
-                    let y = c.node;
-                    if y == v || g.blocked[y as usize] {
+                let max_via = groups[f as usize];
+                // Dijkstra from u, not through v or the batch, only on roads
+                // whose flags are all in f.
+                s.dist[u as usize] = 0;
+                s.touched.push(u);
+                s.heap.push(Reverse((0, u)));
+                let mut settled = 0usize;
+                while let Some(Reverse((d, x))) = s.heap.pop() {
+                    if d > s.dist[x as usize] {
                         continue;
                     }
-                    let nd = d.saturating_add(c.w);
-                    if nd < s.dist[y as usize] && nd <= max_via {
-                        if s.dist[y as usize] == u32::MAX {
-                            s.touched.push(y);
+                    if d > max_via || settled >= settle_limit {
+                        break;
+                    }
+                    settled += 1;
+                    for c in &g.out[x as usize] {
+                        let y = c.node;
+                        if y == v || g.blocked[y as usize] || aflags(c.p) & !f != 0 {
+                            continue;
                         }
-                        s.dist[y as usize] = nd;
-                        s.heap.push(Reverse((nd, y)));
+                        let nd = d.saturating_add(c.w);
+                        if nd < s.dist[y as usize] && nd <= max_via {
+                            if s.dist[y as usize] == u32::MAX {
+                                s.touched.push(y);
+                            }
+                            s.dist[y as usize] = nd;
+                            s.heap.push(Reverse((nd, y)));
+                        }
                     }
                 }
-            }
-            for b in outs {
-                if b.node == u {
-                    continue;
+                for b in outs {
+                    if b.node == u || (fa | aflags(b.p)) != f {
+                        continue;
+                    }
+                    let via = a.w.saturating_add(b.w);
+                    if s.dist[b.node as usize] > via {
+                        res.push((u, b.node, via, f));
+                    }
                 }
-                let via = a.w.saturating_add(b.w);
-                if s.dist[b.node as usize] > via {
-                    res.push((u, b.node, via));
+                for &t in &s.touched {
+                    s.dist[t as usize] = u32::MAX;
                 }
+                s.touched.clear();
+                s.heap.clear();
             }
-            for &t in &s.touched {
-                s.dist[t as usize] = u32::MAX;
-            }
-            s.touched.clear();
-            s.heap.clear();
         }
     });
     res
 }
 
+/// Adds an arc unless an existing arc to the same node is at least as cheap
+/// with no more flags; removes arcs the new one beats the same way.
 fn insert_or_improve(list: &mut Vec<Arc>, node: u32, w: u32, p: u32) {
-    for a in list.iter_mut() {
+    let f = aflags(p);
+    let mut i = 0;
+    while i < list.len() {
+        let a = list[i];
         if a.node == node {
-            if w < a.w {
-                a.w = w;
-                a.p = p;
+            let fa = aflags(a.p);
+            if a.w <= w && fa & !f == 0 {
+                return;
             }
-            return;
+            if w <= a.w && f & !fa == 0 {
+                list.swap_remove(i);
+                continue;
+            }
         }
+        i += 1;
     }
     list.push(Arc { node, w, p });
 }
@@ -190,7 +221,7 @@ pub fn build(n: usize, arcs: Vec<(u32, u32, u32, u32)>) -> ChOut {
             g.blocked[v as usize] = true;
         }
         let limit = if remaining.len() < 2000 { 2000 } else { 500 };
-        let results: Vec<(u32, Vec<(u32, u32, u32)>)> =
+        let results: Vec<(u32, Vec<(u32, u32, u32, u32)>)> =
             batch.par_iter().map(|&v| (v, shortcuts_for(&g, v, limit, n))).collect();
         let mut touched_nb: Vec<u32> = Vec::new();
         for (v, scs) in results {
@@ -213,9 +244,10 @@ pub fn build(n: usize, arcs: Vec<(u32, u32, u32, u32)>) -> ChOut {
                 deleted[x as usize] += 1;
                 level[x as usize] = level[x as usize].max(level[vu] + 1);
             }
-            for (u, w, via) in scs {
-                insert_or_improve(&mut g.out[u as usize], w, via, SHORTCUT | v);
-                insert_or_improve(&mut g.inn[w as usize], u, via, SHORTCUT | v);
+            for (u, w, via, f) in scs {
+                let p = SHORTCUT | (f << FLAG_SHIFT) | v;
+                insert_or_improve(&mut g.out[u as usize], w, via, p);
+                insert_or_improve(&mut g.inn[w as usize], u, via, p);
             }
             contracted[vu] = true;
             g.blocked[vu] = false;
@@ -262,8 +294,9 @@ pub fn build(n: usize, arcs: Vec<(u32, u32, u32, u32)>) -> ChOut {
     ChOut { first, nfwd, nbwd, arcs }
 }
 
-/// Bidirectional upward Dijkstra on the hierarchy (used to verify it).
-pub fn query(ch: &ChOut, s: u32, t: u32) -> Option<u32> {
+/// Bidirectional upward Dijkstra on the hierarchy (used to verify it),
+/// skipping arcs with any of the `avoid` flags.
+pub fn query(ch: &ChOut, s: u32, t: u32, avoid: u32) -> Option<u32> {
     use std::collections::HashMap;
     let mut df: HashMap<u32, u32> = HashMap::new();
     let mut db: HashMap<u32, u32> = HashMap::new();
@@ -293,6 +326,9 @@ pub fn query(ch: &ChOut, s: u32, t: u32) -> Option<u32> {
         let nb = ch.nbwd[x as usize] as usize;
         let range = if fwd { a0..a0 + nf } else { a0 + nf..a0 + nf + nb };
         for a in &ch.arcs[range] {
+            if aflags(a.p) & avoid != 0 {
+                continue;
+            }
             let nd = d.saturating_add(a.w);
             if nd < *dist.get(&a.node).unwrap_or(&u32::MAX) {
                 dist.insert(a.node, nd);
@@ -307,8 +343,9 @@ pub fn query(ch: &ChOut, s: u32, t: u32) -> Option<u32> {
     }
 }
 
-/// Plain Dijkstra on the original arcs (reference for verification).
-pub fn dijkstra(n: usize, adj_first: &[u32], adj: &[(u32, u32)], s: u32, t: u32) -> Option<u32> {
+/// Plain Dijkstra on the original arcs (reference for verification);
+/// `adj` holds (head, weight, avoid flags).
+pub fn dijkstra(n: usize, adj_first: &[u32], adj: &[(u32, u32, u32)], s: u32, t: u32, avoid: u32) -> Option<u32> {
     let mut dist = vec![u32::MAX; n];
     let mut heap = BinaryHeap::new();
     dist[s as usize] = 0;
@@ -320,7 +357,10 @@ pub fn dijkstra(n: usize, adj_first: &[u32], adj: &[(u32, u32)], s: u32, t: u32)
         if d > dist[x as usize] {
             continue;
         }
-        for &(y, w) in &adj[adj_first[x as usize] as usize..adj_first[x as usize + 1] as usize] {
+        for &(y, w, f) in &adj[adj_first[x as usize] as usize..adj_first[x as usize + 1] as usize] {
+            if f & avoid != 0 {
+                continue;
+            }
             let nd = d + w;
             if nd < dist[y as usize] {
                 dist[y as usize] = nd;

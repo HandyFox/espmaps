@@ -8,7 +8,7 @@ use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
 pub const MAGIC: &[u8; 4] = b"EMRT";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const HEADER_SIZE: u64 = 256;
 /// Snapping grid cells per degree.
 pub const CELL_DIV: u32 = 128;
@@ -37,6 +37,11 @@ pub fn cell_key(lat: i32, lon: i32) -> u32 {
 
 struct Sections {
     off: [u64; 10],
+    /// Version 2: speed limits, lane edges, lane pairs, cameras.
+    off2: [u64; 4],
+    n_lane_edges: u32,
+    n_lane_pairs: u32,
+    n_cameras: u32,
 }
 
 /// The file after the first phase: everything except the hierarchy.
@@ -61,7 +66,7 @@ pub fn write_static(path: &Path, g: &Graph) -> Result<Partial> {
     let mut w = BufWriter::with_capacity(8 << 20, f);
     w.write_all(&[0u8; HEADER_SIZE as usize])?;
     let mut pos = HEADER_SIZE;
-    let mut s = Sections { off: [0; 10] };
+    let mut s = Sections { off: [0; 10], off2: [0; 4], n_lane_edges: 0, n_lane_pairs: 0, n_cameras: 0 };
     macro_rules! put {
         ($bytes:expr) => {{
             let b: &[u8] = $bytes;
@@ -143,6 +148,45 @@ pub fn write_static(path: &Path, g: &Graph) -> Result<Partial> {
         put!(&node.to_le_bytes());
         put!(&name.to_le_bytes());
     }
+    align8!();
+
+    // Speed limits: (forward, backward) mph per edge, 0 = not posted.
+    s.off2[0] = pos;
+    {
+        let mut b = Vec::with_capacity(ne * 2);
+        for e in &g.edges {
+            b.push(e.limit_fwd);
+            b.push(e.limit_bwd);
+        }
+        put!(&b);
+    }
+    align8!();
+    // Lanes: (edge, lane pair) for edges with turn:lanes, by edge id; then
+    // the pairs as (forward, backward) name indexes.
+    s.off2[1] = pos;
+    for (i, e) in g.edges.iter().enumerate() {
+        if e.lanes != 0 {
+            put!(&(i as u32).to_le_bytes());
+            put!(&e.lanes.to_le_bytes());
+            s.n_lane_edges += 1;
+        }
+    }
+    align8!();
+    s.off2[2] = pos;
+    for &(f, b) in &g.lane_pairs {
+        put!(&f.to_le_bytes());
+        put!(&b.to_le_bytes());
+    }
+    s.n_lane_pairs = g.lane_pairs.len() as u32;
+    align8!();
+    // Cameras: lat, lon (1e-7 deg), kind, mph.
+    s.off2[3] = pos;
+    for c in &g.cameras {
+        put!(&c.lat.to_le_bytes());
+        put!(&c.lon.to_le_bytes());
+        put!(&[c.kind, c.limit_mph, 0, 0]);
+    }
+    s.n_cameras = g.cameras.len() as u32;
     align8!();
 
     // Snapping grid.
@@ -340,6 +384,12 @@ pub fn write_hierarchy(p: Partial, lat: &[i32], lon: &[i32], ch: &ChOut) -> Resu
     let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     h.extend_from_slice(&ts.to_le_bytes());
     h.extend_from_slice(&total.to_le_bytes());
+    for o in s.off2 {
+        h.extend_from_slice(&o.to_le_bytes()); // 160..192
+    }
+    for c in [s.n_lane_edges, s.n_lane_pairs, s.n_cameras] {
+        h.extend_from_slice(&c.to_le_bytes()); // 192..204
+    }
     h.resize(HEADER_SIZE as usize, 0);
     w.flush()?;
     let mut f = w.into_inner().map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -347,12 +397,14 @@ pub fn write_hierarchy(p: Partial, lat: &[i32], lon: &[i32], ch: &ChOut) -> Resu
     f.write_all(&h)?;
     f.sync_all()?;
     eprintln!(
-        "[write] {} bytes: nodes {}, arcs {}, edges {}, cells {}",
+        "[write] {} bytes: nodes {}, arcs {}, edges {}, cells {}, lane edges {}, cameras {}",
         total,
         n,
         ch.arcs.len(),
         ne,
-        ncells
+        ncells,
+        s.n_lane_edges,
+        s.n_cameras
     );
     Ok(())
 }

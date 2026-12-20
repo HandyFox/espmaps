@@ -1,0 +1,40 @@
+name: Routing builder check
+
+# Builds a routing file from one OpenStreetMap extract with and without
+# avoid flags, verifies queries against Dijkstra and keeps the output.
+on:
+  workflow_dispatch:
+    inputs:
+      osm_url:
+        description: OpenStreetMap extract
+        default: https://download.geofabrik.de/north-america/us/maryland-latest.osm.pbf
+      verify:
+        description: Random queries to verify
+        default: "3000"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build tools
+        run: cd tools && cargo build --release -p em-route-build
+      - name: Download extract
+        run: curl -sSfL --retry 5 -o in.osm.pbf "${{ inputs.osm_url }}" && ls -la in.osm.pbf
+      - name: Without avoid flags
+        run: |
+          EM_NO_AVOID=1 /usr/bin/time -v tools/target/release/em-route-build in.osm.pbf plain.emrt 2> plain.log || true
+          grep -E "^\[|Maximum resident|Elapsed" plain.log
+      - name: With avoid flags
+        run: |
+          /usr/bin/time -v tools/target/release/em-route-build in.osm.pbf out.emrt --verify ${{ inputs.verify }} --tests out.tests 400 2> out.log
+          grep -E "^\[|Maximum resident|Elapsed" out.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: route-check
+          path: |
+            out.emrt
+            out.tests
+            *.log
+          retention-days: 5

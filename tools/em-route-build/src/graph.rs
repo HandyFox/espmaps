@@ -3,7 +3,7 @@
 //! numbers nodes along a Hilbert curve so nearby nodes sit close together in
 //! the file (fewer SD card reads on the device).
 
-use crate::osm::OsmData;
+use crate::osm::{Camera, OsmData};
 use crate::profile::{F_BWD, F_FWD};
 use rayon::prelude::*;
 
@@ -16,6 +16,10 @@ pub struct Edge {
     pub name: u32,
     pub class: u8,
     pub flags: u8,
+    pub limit_fwd: u8,
+    pub limit_bwd: u8,
+    /// Index into `Graph::lane_pairs` (0 = none).
+    pub lanes: u32,
     /// Interior shape points (1e-7 degrees), from `from` to `to`, excluding both ends.
     pub geom_start: u32,
     pub geom_len: u32,
@@ -28,6 +32,8 @@ pub struct Graph {
     pub geom: Vec<(i32, i32)>,
     pub names: Vec<String>,
     pub exits: Vec<(u32, u32)>,
+    pub lane_pairs: Vec<(u32, u32)>,
+    pub cameras: Vec<Camera>,
 }
 
 pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
@@ -71,7 +77,7 @@ const MAX_GEOM: usize = 60_000;
 
 pub fn build(osm: OsmData, min_component: usize) -> Graph {
     let t0 = std::time::Instant::now();
-    let OsmData { ways, refs: ref_idx, node_lat, node_lon, mut node_uses, names, exits } = osm;
+    let OsmData { ways, refs: ref_idx, node_lat, node_lon, mut node_uses, names, exits, lane_pairs, cameras } = osm;
 
     // Ways cut by missing coordinates: the nodes on both sides become ends.
     for w in &ways {
@@ -178,6 +184,9 @@ pub fn build(osm: OsmData, min_component: usize) -> Graph {
                         name: w.name,
                         class: w.class,
                         flags: w.flags,
+                        limit_fwd: w.limit_fwd,
+                        limit_bwd: w.limit_bwd,
+                        lanes: w.lanes,
                         geom_start: gstart as u32,
                         geom_len: (geom.len() - gstart) as u32,
                     });
@@ -240,7 +249,7 @@ pub fn build(osm: OsmData, min_component: usize) -> Graph {
         v.dedup_by_key(|x| x.0);
         v
     };
-    Graph { lat: lat2, lon: lon2, edges: edges2, geom, names, exits: exits2 }
+    Graph { lat: lat2, lon: lon2, edges: edges2, geom, names, exits: exits2, lane_pairs, cameras }
 }
 
 /// Marks nodes that belong to a strongly connected component with at least
