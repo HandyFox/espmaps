@@ -415,6 +415,13 @@ static void on_locate(lv_event_t *e) {
 
 static void on_compass(lv_event_t *e) {
     (void)e;
+    if (mode == M_NAV) {
+        // navigation: switch between heading-up and north-up (remembered)
+        A.nav_north_up = !A.nav_north_up;
+        A.heading_up = !A.nav_north_up;
+        app_save_settings();
+        return;
+    }
     A.heading_up = false;
     A.anim.from = A.cam;
     A.anim.to = A.cam;
@@ -1016,7 +1023,7 @@ static void on_exit_nav(lv_event_t *e) {
 static void on_recenter(lv_event_t *e) {
     (void)e;
     A.follow = true;
-    A.heading_up = true;
+    A.heading_up = !A.nav_north_up;
     show(nav_recenter, false);
 }
 
@@ -1197,6 +1204,8 @@ static void build_browse(lv_obj_t *scr) {
     btn_compass = round_button(scr, ICON_NAVIGATION, 48, on_compass, &compass_icon);
     lv_obj_set_pos(btn_compass, W - 48 - PAD - 4, PAD + 66);
     lv_obj_set_style_text_color(compass_icon, lv_color_hex(0xEA4335), 0);
+    lv_obj_set_style_transform_pivot_x(compass_icon, LV_PCT(50), 0);
+    lv_obj_set_style_transform_pivot_y(compass_icon, LV_PCT(50), 0);
 
     btn_zoom = lv_obj_create(scr);
     lv_obj_add_style(btn_zoom, &st_round_btn, 0);
@@ -1749,8 +1758,10 @@ void ui_tick(void) {
     }
     // compass shows when the map is rotated
     bool rotated = fabs(em_angle_diff(A.cam.bearing, 0)) > 1;
-    show(btn_compass, rotated && (mode == M_BROWSE || mode == M_PLACE));
-    if (rotated) lv_obj_set_style_transform_rotation(compass_icon, (int32_t)(-A.cam.bearing * 10), 0);
+    // in navigation the compass is always there: tap for north-up / heading-up
+    show(btn_compass, (rotated && (mode == M_BROWSE || mode == M_PLACE)) || mode == M_NAV);
+    lv_obj_set_y(btn_compass, mode == M_NAV ? PAD + 6 : PAD + 66);
+    lv_obj_set_style_transform_rotation(compass_icon, (int32_t)(-A.cam.bearing * 10), 0);
     show(btn_zoom, mode != M_NAV);
     show(btn_loc, mode == M_BROWSE || mode == M_PLACE || mode == M_SEARCH);
     // GPS status
@@ -1831,6 +1842,14 @@ void app_debug_command(const char *cmd) {
     } else if (sscanf(cmd, "route %lf", &x) == 1) {
         app_route_choose((int)x);
         refresh_route_panel();
+    } else if (strcmp(cmd, "compass") == 0) {
+        on_compass(NULL);
+    } else if (strcmp(cmd, "pan") == 0) {
+        A.follow = false;
+        A.cam.x += 200.0 / (256 * pow(2, A.cam.zoom));
+        if (mode == M_NAV) show(nav_recenter, true);
+    } else if (strcmp(cmd, "recenter") == 0) {
+        on_recenter(NULL);
     } else if (strcmp(cmd, "save") == 0) {
         on_save(NULL);
     } else if (strcmp(cmd, "sethome") == 0 || strcmp(cmd, "setwork") == 0) {

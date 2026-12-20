@@ -122,8 +122,8 @@ void app_save_settings(void) {
     app_path(p, sizeof p, "user/settings.txt");
     FILE *f = fopen(p, "w");
     if (!f) return;
-    fprintf(f, "theme=%d\nlat=%.6f\nlon=%.6f\nzoom=%.2f\nsearch_all=%d\navoid=%u\n", A.theme, em_merc_lat(A.cam.y),
-            em_merc_lon(A.cam.x), A.cam.zoom, A.search_all, A.avoid);
+    fprintf(f, "theme=%d\nlat=%.6f\nlon=%.6f\nzoom=%.2f\nsearch_all=%d\navoid=%u\nnav_north_up=%d\n", A.theme,
+            em_merc_lat(A.cam.y), em_merc_lon(A.cam.x), A.cam.zoom, A.search_all, A.avoid, A.nav_north_up);
     fclose(f);
 }
 
@@ -142,6 +142,7 @@ static void load_settings(void) {
             unsigned av;
             if (sscanf(line, "search_all=%d", &sa) == 1) A.search_all = sa;
             if (sscanf(line, "avoid=%u", &av) == 1) A.avoid = av & 7u;
+            if (sscanf(line, "nav_north_up=%d", &sa) == 1) A.nav_north_up = sa;
         }
         fclose(f);
     }
@@ -765,7 +766,8 @@ static void update_camera(void) {
         if (A.nav.have_state && A.nav.st.to_next_m < 250 && sp < 27) z = fmax(z, 16.5);
         to.zoom = A.cam.zoom + (z - A.cam.zoom) * 0.03;
         to.bearing = A.heading_up ? heading : 0;
-        to.anchor_y = 0.70f;
+        // heading-up: the car low, to see ahead; north-up: ahead can be anywhere
+        to.anchor_y = A.heading_up ? 0.70f : 0.55f;
         to.anchor_x = 0.62f;
     } else {
         to.bearing = A.heading_up ? heading : 0;
@@ -1078,7 +1080,7 @@ void app_nav_start(void) {
     A.nav.rerouting = false;
     A.nav.have_state = false;
     A.follow = true;
-    A.heading_up = true;
+    A.heading_up = !A.nav_north_up;
     A.anim.active = false;
     A.cam.zoom = 16.5;
     if (A.fix.valid) on_fix(&A.fix);

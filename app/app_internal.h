@@ -77,6 +77,7 @@ typedef struct {
     volatile bool tiles_dirty;
     bool overlay_dirty;
     bool follow, heading_up;
+    bool nav_north_up;  // navigation keeps north up (setting)
     struct {
         bool active;
         double t0, dur;
