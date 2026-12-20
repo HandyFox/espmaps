@@ -21,8 +21,8 @@ on:
         type: boolean
         default: true
       osm_url:
-        description: "OpenStreetMap extract for routing"
-        default: https://download.geofabrik.de/north-america/us-latest.osm.pbf
+        description: "OpenStreetMap extract for routing (us-regions = the US from Geofabrik's 5 regions, downloaded in parallel)"
+        default: us-regions
 
 permissions:
   contents: write
@@ -134,9 +134,37 @@ jobs:
           name: manifest-national
           path: w/out/manifest-national.tsv
 
+  osm:
+    # The US in Geofabrik's five regions, each on its own runner (one big
+    # download from one runner can be throttled to a crawl).
+    if: ${{ inputs.routing && inputs.osm_url == 'us-regions' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    strategy:
+      fail-fast: true
+      matrix:
+        region: [us-midwest, us-northeast, us-pacific, us-south, us-west]
+    steps:
+      - name: Download
+        working-directory: /mnt
+        run: |
+          sudo chown "$USER" /mnt
+          url="https://download.geofabrik.de/north-america/${{ matrix.region }}-latest.osm.pbf"
+          for i in 1 2 3 4 5 6 7 8; do
+            curl -sSfL -C - --retry 5 --speed-limit 20000 --speed-time 300 -o "${{ matrix.region }}.osm.pbf" "$url" && break
+            echo "download interrupted, resuming ($i)"; sleep 20
+          done
+          ls -la /mnt/*.pbf
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osm-${{ matrix.region }}
+          path: /mnt/${{ matrix.region }}.osm.pbf
+          compression-level: 0
+          retention-days: 1
+
   routing:
-    if: ${{ inputs.routing }}
-    needs: [prepare, tools]
+    if: ${{ always() && inputs.routing && needs.tools.result == 'success' && (needs.osm.result == 'success' || needs.osm.result == 'skipped') }}
+    needs: [prepare, tools, osm]
     runs-on: ubuntu-latest
     timeout-minutes: 350
     env:
@@ -153,13 +181,28 @@ jobs:
           sudo mkdir -p /mnt/w && sudo chown "$USER" /mnt/w
           sudo fallocate -l 12G /mnt/swapfile && sudo chmod 600 /mnt/swapfile && sudo mkswap /mnt/swapfile && sudo swapon /mnt/swapfile || true
           df -h /mnt; free -g
+      - uses: actions/download-artifact@v4
+        if: ${{ inputs.osm_url == 'us-regions' }}
+        with:
+          pattern: osm-*
+          path: /mnt/w/regions
+      - name: Merge the regions
+        if: ${{ inputs.osm_url == 'us-regions' }}
+        working-directory: /mnt/w
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool
+          ls -la regions/*/
+          osmium merge regions/*/*.osm.pbf -o us.osm.pbf
+          rm -rf regions
+          ls -la us.osm.pbf
       - name: Download OpenStreetMap
+        if: ${{ inputs.osm_url != 'us-regions' }}
         working-directory: /mnt/w
         timeout-minutes: 180
         run: |
           # Resume after drops; give up on a stalled connection instead of hanging.
           for i in 1 2 3 4 5 6; do
-            curl -sSfL -C - --speed-limit 200000 --speed-time 120 -o us.osm.pbf "${{ inputs.osm_url }}" && break
+            curl -sSfL -C - --speed-limit 20000 --speed-time 300 -o us.osm.pbf "${{ inputs.osm_url }}" && break
             echo "download interrupted, resuming ($i)"; sleep 10
           done
           ls -la us.osm.pbf
@@ -169,7 +212,7 @@ jobs:
           mkdir -p out
           # spot checks against plain Dijkstra on smaller extracts; the US run needs the memory
           verify="--verify 300"
-          case "${{ inputs.osm_url }}" in *us-latest*) verify="" ;; esac
+          case "${{ inputs.osm_url }}" in *us-latest*|us-regions) verify="" ;; esac
           /usr/bin/time -v "$GITHUB_WORKSPACE/bin/em-route-build" us.osm.pbf out/route__us.emrt --min-component 50 $verify 2> >(tee build.log >&2)
           rm -f us.osm.pbf
       - name: Upload
@@ -182,7 +225,9 @@ jobs:
 
   publish:
     needs: [prepare, packs, national, routing]
-    if: ${{ always() && needs.national.result == 'success' && needs.packs.result != 'cancelled' }}
+    # A release without the routing it was asked to build stays a draft: the
+    # download script would otherwise pick it and leave the card without routing.
+    if: ${{ always() && needs.national.result == 'success' && needs.packs.result != 'cancelled' && (needs.routing.result == 'success' || needs.routing.result == 'skipped') }}
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
