@@ -8,7 +8,31 @@
 #include "em_guide.h"
 #include "em_io.h"
 
+static int lanes_selftest(void) {
+    em_lane_t l[EM_MAX_LANES];
+    int bad = 0;
+    // left turn on "left|through|through;right": lane 0 only
+    int n = em_parse_lanes("left|through|through;right", EM_M_LEFT, l, EM_MAX_LANES);
+    if (n != 3 || l[0].use != EM_LANE_LEFT || l[1].use || l[2].use) bad++;
+    // right turn: lane 2, highlighted as a right arrow
+    n = em_parse_lanes("left|through|through;right", EM_M_RIGHT, l, EM_MAX_LANES);
+    if (n != 3 || l[2].use != EM_LANE_RIGHT || l[0].use || l[1].use) bad++;
+    // freeway exit right
+    n = em_parse_lanes("through|through|through;slight_right|slight_right", EM_M_RAMP_RIGHT, l, EM_MAX_LANES);
+    if (n != 4 || !l[2].use || !l[3].use || l[0].use) bad++;
+    // straight with unmarked lanes
+    n = em_parse_lanes("left||", EM_M_STRAIGHT, l, EM_MAX_LANES);
+    if (n != 3 || l[0].use || !l[1].use || !l[2].use) bad++;
+    // nothing marked, or every lane fits: no lane display
+    if (em_parse_lanes("||", EM_M_LEFT, l, EM_MAX_LANES) != 0) bad++;
+    if (em_parse_lanes("through|through", EM_M_STRAIGHT, l, EM_MAX_LANES) != 0) bad++;
+    printf("lane parser: %s\n", bad ? "FAILED" : "ok");
+    return bad;
+}
+
 int main(int argc, char **argv) {
+    if (lanes_selftest()) return 1;
+    if (argc < 2) return 0;
     em_cache_init(8 << 20);
     em_router_t *r = em_router_open(argv[1]);
     if (!r) return 1;

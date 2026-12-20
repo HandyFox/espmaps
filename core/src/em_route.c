@@ -9,6 +9,8 @@
 #include "em_io.h"
 
 #define SHORTCUT 0x80000000u
+#define P_ID(p) ((p)&0x0FFFFFFFu)        // edge id or middle node
+#define P_FLAGS(p) (((p) >> 28) & 7u)     // avoid flags (version 2)
 #define NONE 0xFFFFFFFFu
 #define SEED 0xFFFFFFFEu
 #define NODE_SIZE 24
@@ -41,8 +43,12 @@ typedef struct {
 
 struct em_router {
     em_file_t *f;
+    int version;
+    unsigned avoid;
     uint32_t n_nodes, n_arcs, n_edges, n_names, n_exits, n_cells, n_adj, cell_div;
     uint64_t off[S_COUNT];
+    uint64_t off2[4];  // version 2: speed limits, lane edges, lane pairs, cameras
+    uint32_t n_lane_edges, n_lane_pairs, n_cameras;
     map_t fm, bm;
     heap_t fh, bh;
     arc_t *arcbuf;
@@ -152,13 +158,21 @@ em_router_t *em_router_open(const char *path) {
     em_file_t *f = em_file_open(path);
     if (!f) return NULL;
     uint8_t h[256];
-    if (!em_file_read(f, 0, h, sizeof h) || memcmp(h, "EMRT", 4) != 0 || em_u32(h + 4) != 1) {
-        fprintf(stderr, "em_router: %s is not a version 1 routing file\n", path);
+    uint32_t ver = 0;
+    if (!em_file_read(f, 0, h, sizeof h) || memcmp(h, "EMRT", 4) != 0 || ((ver = em_u32(h + 4)) != 1 && ver != 2)) {
+        fprintf(stderr, "em_router: %s is not a routing file this version can read\n", path);
         em_file_close(f);
         return NULL;
     }
     em_router_t *r = calloc(1, sizeof(*r));
     r->f = f;
+    r->version = (int)ver;
+    if (ver >= 2) {
+        for (int i = 0; i < 4; i++) r->off2[i] = em_u64(h + 160 + 8 * i);
+        r->n_lane_edges = em_u32(h + 192);
+        r->n_lane_pairs = em_u32(h + 196);
+        r->n_cameras = em_u32(h + 200);
+    }
     r->n_nodes = em_u32(h + 8);
     r->n_arcs = em_u32(h + 12);
     r->n_edges = em_u32(h + 16);
@@ -185,6 +199,15 @@ void em_router_close(em_router_t *r) {
 uint32_t em_router_node_count(const em_router_t *r) { return r->n_nodes; }
 uint32_t em_router_edge_count(const em_router_t *r) { return r->n_edges; }
 uint32_t em_router_last_settled(const em_router_t *r) { return r->settled; }
+int em_router_version(const em_router_t *r) { return r->version; }
+void em_router_set_avoid(em_router_t *r, unsigned mask) { r->avoid = mask & 7u; }
+
+int em_router_speed_limit(em_router_t *r, uint32_t edge, bool reverse) {
+    if (r->version < 2 || edge >= r->n_edges) return 0;
+    uint8_t b;
+    if (!em_file_read(r->f, r->off2[0] + 2ull * edge + (reverse ? 1 : 0), &b, 1)) return 0;
+    return b;
+}
 
 bool em_router_node(em_router_t *r, uint32_t id, em_node_t *o) {
     uint8_t b[NODE_SIZE];
@@ -335,6 +358,49 @@ void em_router_exit(em_router_t *r, uint32_t node, char *out, int len) {
     }
 }
 
+void em_router_lanes(em_router_t *r, uint32_t edge, bool reverse, char *out, int len) {
+    out[0] = 0;
+    if (r->version < 2 || !r->n_lane_edges) return;
+    uint32_t lo = 0, hi = r->n_lane_edges;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        uint8_t b[8];
+        if (!em_file_read(r->f, r->off2[1] + 8ull * mid, b, 8)) return;
+        uint32_t e = em_u32(b);
+        if (e == edge) {
+            uint32_t pair = em_u32(b + 4);
+            uint8_t pb[8];
+            if (pair >= r->n_lane_pairs || !em_file_read(r->f, r->off2[2] + 8ull * pair, pb, 8)) return;
+            uint32_t name = em_u32(pb + (reverse ? 4 : 0));
+            if (name) read_name(r, name, out, len);
+            return;
+        }
+        if (e < edge) lo = mid + 1;
+        else hi = mid;
+    }
+}
+
+int em_router_cameras(em_router_t *r, em_camera_t **out) {
+    *out = NULL;
+    if (r->version < 2 || !r->n_cameras) return 0;
+    em_camera_t *c = malloc(sizeof(em_camera_t) * r->n_cameras);
+    uint8_t *buf = malloc(12ull * r->n_cameras);
+    if (!c || !buf || !em_file_read(r->f, r->off2[3], buf, 12ull * r->n_cameras)) {
+        free(c);
+        free(buf);
+        return 0;
+    }
+    for (uint32_t i = 0; i < r->n_cameras; i++) {
+        c[i].lat = em_i32(buf + 12 * i);
+        c[i].lon = em_i32(buf + 12 * i + 4);
+        c[i].kind = buf[12 * i + 8];
+        c[i].limit_mph = buf[12 * i + 9];
+    }
+    free(buf);
+    *out = c;
+    return (int)r->n_cameras;
+}
+
 // ---------------------------------------------------------------- snapping
 
 static uint32_t cell_key(int32_t lat, int32_t lon, uint32_t div) {
@@ -465,14 +531,17 @@ bool em_router_snap(em_router_t *r, double lat, double lon, const em_snap_opts_t
 
 // ---------------------------------------------------------------- queries
 
-static uint32_t run_query(em_router_t *r, uint32_t *meet) {
+// full: explore both upward search spaces completely (alternative routes)
+// instead of stopping once the best route is certain.
+static uint32_t run_query_ex(em_router_t *r, uint32_t *meet, bool full) {
     uint32_t best = NONE;
     *meet = NONE;
     r->settled = 0;
     for (;;) {
         uint32_t mf = heap_min(&r->fh), mb = heap_min(&r->bh);
         uint32_t mn = mf < mb ? mf : mb;
-        if (mn == NONE || mn >= best) break;
+        if (mn == NONE || (!full && mn >= best)) break;
+        if (full && r->settled > 200000) break;
         bool fwd = mf <= mb;
         heap_t *h = fwd ? &r->fh : &r->bh;
         map_t *m = fwd ? &r->fm : &r->bm;
@@ -493,6 +562,7 @@ static uint32_t run_query(em_router_t *r, uint32_t *meet) {
         // Copy: the arc buffer is reused by nested reads.
         for (uint32_t i = a0; i < a1; i++) {
             arc_t a = arcs[i];
+            if (P_FLAGS(a.p) & r->avoid) continue;
             uint32_t nd = it.dist + a.w;
             ent_t *t = map_put(m, a.head);
             if (nd < t->dist) {
@@ -505,6 +575,8 @@ static uint32_t run_query(em_router_t *r, uint32_t *meet) {
     }
     return best;
 }
+
+static uint32_t run_query(em_router_t *r, uint32_t *meet) { return run_query_ex(r, meet, false); }
 
 static void start_search(em_router_t *r) {
     map_reset(&r->fm, 4096);
@@ -548,33 +620,52 @@ static void leg_push(legvec_t *v, uint32_t edge, uint8_t rev) {
     v->n++;
 }
 
-static bool unpack(em_router_t *r, uint32_t u, uint32_t v, uint32_t p, legvec_t *out) {
+// Expands hierarchy arc u -> v (payload p, weight w) into original edges.
+// A shortcut via m is the pair of m's arcs (m <- u, m -> v) whose weights add
+// up to w and whose flags make up p's flags.
+static bool unpack(em_router_t *r, uint32_t u, uint32_t v, uint32_t p, uint32_t w, legvec_t *out) {
     typedef struct {
-        uint32_t u, v, p;
+        uint32_t u, v, p, w;
     } item_t;
     item_t stack[512];
     int sp = 0;
-    stack[sp++] = (item_t){u, v, p};
+    stack[sp++] = (item_t){u, v, p, w};
     while (sp > 0) {
         item_t it = stack[--sp];
         if (!(it.p & SHORTCUT)) {
             em_edge_t e;
-            if (!em_router_edge(r, it.p, &e)) return false;
-            leg_push(out, it.p, !(e.from == it.u && e.to == it.v));
+            if (!em_router_edge(r, P_ID(it.p), &e)) return false;
+            leg_push(out, P_ID(it.p), !(e.from == it.u && e.to == it.v));
             continue;
         }
-        uint32_t m = it.p & ~SHORTCUT;
+        uint32_t m = P_ID(it.p);
         em_node_t n;
         arc_t *arcs;
         if (!em_router_node(r, m, &n) || !read_arcs(r, &n, &arcs)) return false;
-        uint32_t p1 = NONE, p2 = NONE;
-        for (uint32_t i = 0; i < n.n_fwd; i++)
-            if (arcs[i].head == it.v) p2 = arcs[i].p;
-        for (uint32_t i = n.n_fwd; i < (uint32_t)n.n_fwd + n.n_bwd; i++)
-            if (arcs[i].head == it.u) p1 = arcs[i].p;
-        if (p1 == NONE || p2 == NONE || sp + 2 > 512) return false;
-        stack[sp++] = (item_t){m, it.v, p2};
-        stack[sp++] = (item_t){it.u, m, p1};
+        uint32_t nf = n.n_fwd, nt = (uint32_t)n.n_fwd + n.n_bwd;
+        int b1 = -1, b2 = -1, any1 = -1, any2 = -1;
+        for (uint32_t j = nf; j < nt && b1 < 0; j++) {
+            if (arcs[j].head != it.u) continue;
+            any1 = (int)j;
+            for (uint32_t k = 0; k < nf; k++) {
+                if (arcs[k].head != it.v) continue;
+                any2 = (int)k;
+                if ((uint64_t)arcs[j].w + arcs[k].w == it.w &&
+                    (P_FLAGS(arcs[j].p) | P_FLAGS(arcs[k].p)) == P_FLAGS(it.p)) {
+                    b1 = (int)j;
+                    b2 = (int)k;
+                    break;
+                }
+            }
+        }
+        if (b1 < 0) {  // should not happen; take any matching pair
+            b1 = any1;
+            b2 = any2;
+        }
+        if (b1 < 0 || b2 < 0 || sp + 2 > 512) return false;
+        arc_t a1 = arcs[b1], a2 = arcs[b2];
+        stack[sp++] = (item_t){m, it.v, a2.p, a2.w};
+        stack[sp++] = (item_t){it.u, m, a1.p, a1.w};
     }
     return true;
 }
@@ -652,107 +743,38 @@ static void add_shape(em_router_t *r, ptvec_t *pts, uint32_t edge, float t0, flo
 #define TAG_A 1  // seed at edge "from" node
 #define TAG_B 2  // seed at edge "to" node
 
-bool em_router_route(em_router_t *r, const em_snap_t *src, const em_snap_t *dst, em_route_t *out) {
-    memset(out, 0, sizeof *out);
-    em_edge_t es, et;
-    if (!em_router_edge(r, src->edge, &es) || !em_router_edge(r, dst->edge, &et)) return false;
+static void seed_route(em_router_t *r, const em_snap_t *src, const em_snap_t *dst, const em_edge_t *es,
+                       const em_edge_t *et) {
     start_search(r);
     // Forward seeds: leave the start edge at either end.
-    if (es.flags & EM_F_FWD) seed(r, true, es.to, (uint32_t)lroundf((1 - src->t) * es.time_ds), TAG_B);
-    if (es.flags & EM_F_BWD) seed(r, true, es.from, (uint32_t)lroundf(src->t * es.time_ds), TAG_A);
+    if (es->flags & EM_F_FWD) seed(r, true, es->to, (uint32_t)lroundf((1 - src->t) * es->time_ds), TAG_B);
+    if (es->flags & EM_F_BWD) seed(r, true, es->from, (uint32_t)lroundf(src->t * es->time_ds), TAG_A);
     // Backward seeds: enter the target edge at either end.
-    if (et.flags & EM_F_FWD) seed(r, false, et.from, (uint32_t)lroundf(dst->t * et.time_ds), TAG_A);
-    if (et.flags & EM_F_BWD) seed(r, false, et.to, (uint32_t)lroundf((1 - dst->t) * et.time_ds), TAG_B);
-    uint32_t meet;
-    uint32_t best = run_query(r, &meet);
-    // Start and end on the same edge, driving along it.
-    uint32_t direct = NONE;
-    if (src->edge == dst->edge) {
-        if ((es.flags & EM_F_FWD) && dst->t >= src->t) direct = (uint32_t)lroundf((dst->t - src->t) * es.time_ds);
-        if ((es.flags & EM_F_BWD) && dst->t <= src->t) direct = (uint32_t)lroundf((src->t - dst->t) * es.time_ds);
-    }
+    if (et->flags & EM_F_FWD) seed(r, false, et->from, (uint32_t)lroundf(dst->t * et->time_ds), TAG_A);
+    if (et->flags & EM_F_BWD) seed(r, false, et->to, (uint32_t)lroundf((1 - dst->t) * et->time_ds), TAG_B);
+}
+
+static void fill_shape(em_router_t *r, const em_snap_t *src, const em_snap_t *dst, legvec_t *legs, em_route_t *out) {
     ptvec_t pts = {0};
-    legvec_t legs = {0};
-    if (direct != NONE && direct <= best) {
-        leg_push(&legs, src->edge, dst->t < src->t);
-        add_shape(r, &pts, src->edge, src->t, dst->t, 0);
-        out->total_s = direct / 10.0;
-    } else {
-        if (best == NONE || meet == NONE) return false;
-        // Hierarchy arcs from the start seed to the meeting node...
-        typedef struct {
-            uint32_t u, v, p;
-        } harc_t;
-        harc_t *ha = NULL;
-        uint32_t nha = 0, cap = 0;
-        uint32_t x = meet, ftag = 0, btag = 0;
-        for (;;) {
-            ent_t *e = map_find(&r->fm, x);
-            if (!e) break;
-            if (e->parent == NONE) {
-                ftag = e->payload;
-                break;
-            }
-            if (nha == cap) {
-                cap = cap ? cap * 2 : 64;
-                ha = realloc(ha, sizeof(harc_t) * cap);
-            }
-            ha[nha++] = (harc_t){e->parent, x, e->payload};
-            x = e->parent;
+    for (uint32_t i = 0; i < legs->n; i++) {
+        float t0, t1;
+        if (legs->n == 1) {
+            t0 = src->t;
+            t1 = dst->t;
+        } else if (i == 0) {
+            t0 = src->t;
+            t1 = legs->a[i].reverse ? 0 : 1;
+        } else if (i + 1 == legs->n) {
+            t0 = legs->a[i].reverse ? 1 : 0;
+            t1 = dst->t;
+        } else {
+            t0 = legs->a[i].reverse ? 1 : 0;
+            t1 = legs->a[i].reverse ? 0 : 1;
         }
-        for (uint32_t i = 0; i < nha / 2; i++) {
-            harc_t t = ha[i];
-            ha[i] = ha[nha - 1 - i];
-            ha[nha - 1 - i] = t;
-        }
-        // ...then from the meeting node to the target seed.
-        x = meet;
-        for (;;) {
-            ent_t *e = map_find(&r->bm, x);
-            if (!e) break;
-            if (e->parent == NONE) {
-                btag = e->payload;
-                break;
-            }
-            if (nha == cap) {
-                cap = cap ? cap * 2 : 64;
-                ha = realloc(ha, sizeof(harc_t) * cap);
-            }
-            ha[nha++] = (harc_t){x, e->parent, e->payload};
-            x = e->parent;
-        }
-        // Start edge, unpacked middle, end edge.
-        bool src_rev = ftag == TAG_A;  // left via "from": drove the edge backwards
-        bool dst_rev = btag == TAG_B;  // entered via "to": drove the edge backwards
-        leg_push(&legs, src->edge, src_rev);
-        for (uint32_t i = 0; i < nha; i++) {
-            if (!unpack(r, ha[i].u, ha[i].v, ha[i].p, &legs)) {
-                free(ha);
-                free(legs.a);
-                return false;
-            }
-        }
-        free(ha);
-        leg_push(&legs, dst->edge, dst_rev);
-        // Shape.
-        for (uint32_t i = 0; i < legs.n; i++) {
-            float t0, t1;
-            if (i == 0) {
-                t0 = src->t;
-                t1 = legs.a[i].reverse ? 0 : 1;
-            } else if (i + 1 == legs.n) {
-                t0 = legs.a[i].reverse ? 1 : 0;
-                t1 = dst->t;
-            } else {
-                t0 = legs.a[i].reverse ? 1 : 0;
-                t1 = legs.a[i].reverse ? 0 : 1;
-            }
-            add_shape(r, &pts, legs.a[i].edge, t0, t1, i);
-        }
-        out->total_s = best / 10.0;
+        add_shape(r, &pts, legs->a[i].edge, t0, t1, i);
     }
-    out->n_edges = legs.n;
-    out->edges = legs.a;
+    out->n_edges = legs->n;
+    out->edges = legs->a;
     out->start_t = src->t;
     out->end_t = dst->t;
     out->n_pts = pts.n;
@@ -761,7 +783,279 @@ bool em_router_route(em_router_t *r, const em_snap_t *src, const em_snap_t *dst,
     out->dist = pts.dist;
     out->pt_edge = pts.pe;
     out->total_m = pts.n ? pts.dist[pts.n - 1] : 0;
+}
+
+// Builds the route that meets at `meet` from the current search trees.
+static bool make_route(em_router_t *r, const em_snap_t *src, const em_snap_t *dst, uint32_t meet, uint32_t cost,
+                       em_route_t *out) {
+    typedef struct {
+        uint32_t u, v, p, w;
+    } harc_t;
+    harc_t *ha = NULL;
+    uint32_t nha = 0, cap = 0;
+    uint32_t x = meet, ftag = 0, btag = 0;
+    // Hierarchy arcs from the start seed to the meeting node...
+    for (;;) {
+        ent_t *e = map_find(&r->fm, x);
+        if (!e) break;
+        if (e->parent == NONE) {
+            ftag = e->payload;
+            break;
+        }
+        ent_t *pe = map_find(&r->fm, e->parent);
+        if (nha == cap) {
+            cap = cap ? cap * 2 : 64;
+            ha = realloc(ha, sizeof(harc_t) * cap);
+        }
+        ha[nha++] = (harc_t){e->parent, x, e->payload, pe ? e->dist - pe->dist : 0};
+        x = e->parent;
+    }
+    for (uint32_t i = 0; i < nha / 2; i++) {
+        harc_t t = ha[i];
+        ha[i] = ha[nha - 1 - i];
+        ha[nha - 1 - i] = t;
+    }
+    // ...then from the meeting node to the target seed.
+    x = meet;
+    for (;;) {
+        ent_t *e = map_find(&r->bm, x);
+        if (!e) break;
+        if (e->parent == NONE) {
+            btag = e->payload;
+            break;
+        }
+        ent_t *pe = map_find(&r->bm, e->parent);
+        if (nha == cap) {
+            cap = cap ? cap * 2 : 64;
+            ha = realloc(ha, sizeof(harc_t) * cap);
+        }
+        ha[nha++] = (harc_t){x, e->parent, e->payload, pe ? e->dist - pe->dist : 0};
+        x = e->parent;
+    }
+    if (!ftag || !btag) {
+        free(ha);
+        return false;
+    }
+    legvec_t legs = {0};
+    bool src_rev = ftag == TAG_A;  // left via "from": drove the edge backwards
+    bool dst_rev = btag == TAG_B;  // entered via "to": drove the edge backwards
+    leg_push(&legs, src->edge, src_rev);
+    for (uint32_t i = 0; i < nha; i++) {
+        if (!unpack(r, ha[i].u, ha[i].v, ha[i].p, ha[i].w, &legs)) {
+            free(ha);
+            free(legs.a);
+            return false;
+        }
+    }
+    free(ha);
+    leg_push(&legs, dst->edge, dst_rev);
+    fill_shape(r, src, dst, &legs, out);
+    out->total_s = cost / 10.0;
     return true;
+}
+
+bool em_router_route(em_router_t *r, const em_snap_t *src, const em_snap_t *dst, em_route_t *out) {
+    memset(out, 0, sizeof *out);
+    em_edge_t es, et;
+    if (!em_router_edge(r, src->edge, &es) || !em_router_edge(r, dst->edge, &et)) return false;
+    seed_route(r, src, dst, &es, &et);
+    uint32_t meet;
+    uint32_t best = run_query(r, &meet);
+    // Start and end on the same edge, driving along it.
+    uint32_t direct = NONE;
+    if (src->edge == dst->edge) {
+        if ((es.flags & EM_F_FWD) && dst->t >= src->t) direct = (uint32_t)lroundf((dst->t - src->t) * es.time_ds);
+        if ((es.flags & EM_F_BWD) && dst->t <= src->t) direct = (uint32_t)lroundf((src->t - dst->t) * es.time_ds);
+    }
+    if (direct != NONE && direct <= best) {
+        legvec_t legs = {0};
+        leg_push(&legs, src->edge, dst->t < src->t);
+        fill_shape(r, src, dst, &legs, out);
+        out->total_s = direct / 10.0;
+        return true;
+    }
+    if (best == NONE || meet == NONE) return false;
+    return make_route(r, src, dst, meet, best, out);
+}
+
+// Appends route b to a (b starts where a ends).
+static void route_append(em_route_t *a, em_route_t *b) {
+    uint32_t e0 = a->n_edges, p0 = a->n_pts;
+    a->edges = realloc(a->edges, sizeof(em_leg_edge_t) * (a->n_edges + b->n_edges));
+    memcpy(a->edges + e0, b->edges, sizeof(em_leg_edge_t) * b->n_edges);
+    a->n_edges += b->n_edges;
+    uint32_t n = a->n_pts + b->n_pts;
+    a->lat = realloc(a->lat, 4 * n);
+    a->lon = realloc(a->lon, 4 * n);
+    a->dist = realloc(a->dist, 4 * n);
+    a->pt_edge = realloc(a->pt_edge, 4 * n);
+    float d0 = p0 ? a->dist[p0 - 1] : 0;
+    for (uint32_t i = 0; i < b->n_pts; i++) {
+        a->lat[p0 + i] = b->lat[i];
+        a->lon[p0 + i] = b->lon[i];
+        a->dist[p0 + i] = d0 + b->dist[i];
+        a->pt_edge[p0 + i] = e0 + b->pt_edge[i];
+    }
+    a->n_pts = n;
+    a->total_m += b->total_m;
+    a->total_s += b->total_s;
+    a->end_t = b->end_t;
+    if (a->n_via < EM_MAX_STOPS) {
+        a->via_pt[a->n_via] = p0;
+        a->via_edge[a->n_via] = e0;
+        a->n_via++;
+    }
+    em_route_free(b);
+}
+
+bool em_router_route_via(em_router_t *r, const em_snap_t *stops, int n, em_route_t *out) {
+    memset(out, 0, sizeof *out);
+    if (n < 2 || n > EM_MAX_STOPS + 2) return false;
+    if (!em_router_route(r, &stops[0], &stops[1], out)) return false;
+    for (int i = 2; i < n; i++) {
+        em_route_t leg;
+        if (!em_router_route(r, &stops[i - 1], &stops[i], &leg)) {
+            em_route_free(out);
+            return false;
+        }
+        route_append(out, &leg);
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------- alternatives
+
+typedef struct {
+    uint32_t *k;
+    uint32_t cap;
+} eset_t;
+
+static void eset_init(eset_t *s, uint32_t n) {
+    s->cap = 64;
+    while (s->cap < n * 2) s->cap *= 2;
+    s->k = malloc(4 * s->cap);
+    memset(s->k, 0xFF, 4 * s->cap);
+}
+
+// Returns false if already present.
+static bool eset_add(eset_t *s, uint32_t key) {
+    uint32_t m = s->cap - 1, h = mhash(key) & m;
+    while (s->k[h] != NONE) {
+        if (s->k[h] == key) return false;
+        h = (h + 1) & m;
+    }
+    s->k[h] = key;
+    return true;
+}
+
+static bool eset_has(const eset_t *s, uint32_t key) {
+    uint32_t m = s->cap - 1, h = mhash(key) & m;
+    while (s->k[h] != NONE) {
+        if (s->k[h] == key) return true;
+        h = (h + 1) & m;
+    }
+    return false;
+}
+
+// Share of route `a`'s length on edges of set `s`.
+static double shared_share(em_router_t *r, const em_route_t *a, const eset_t *s) {
+    double total = 0, shared = 0;
+    for (uint32_t i = 0; i < a->n_edges; i++) {
+        em_edge_t e;
+        if (!em_router_edge(r, a->edges[i].edge, &e)) continue;
+        total += e.len_dm;
+        if (eset_has(s, a->edges[i].edge)) shared += e.len_dm;
+    }
+    return total > 0 ? shared / total : 1;
+}
+
+typedef struct {
+    uint32_t node, cost;
+} cand_t;
+
+static int cand_cmp(const void *a, const void *b) {
+    uint32_t x = ((const cand_t *)a)->cost, y = ((const cand_t *)b)->cost;
+    return x < y ? -1 : x > y;
+}
+
+int em_router_alternatives(em_router_t *r, const em_snap_t *src, const em_snap_t *dst, const em_route_t *main,
+                           em_route_t *out, int max) {
+    if (max <= 0 || !main->n_edges) return 0;
+    em_edge_t es, et;
+    if (!em_router_edge(r, src->edge, &es) || !em_router_edge(r, dst->edge, &et)) return 0;
+    seed_route(r, src, dst, &es, &et);
+    uint32_t meet;
+    uint32_t best = run_query_ex(r, &meet, true);
+    if (best == NONE) return 0;
+    // Via nodes: reached from both sides, at most 30% slower in total.
+    uint32_t limit = (uint32_t)(best * 1.3);
+    cand_t *c = NULL;
+    uint32_t nc = 0, cc = 0;
+    for (uint32_t i = 0; i < r->fm.cap; i++) {
+        ent_t *e = &r->fm.e[i];
+        if (e->node == NONE || e->dist == NONE) continue;
+        ent_t *o = map_find(&r->bm, e->node);
+        if (!o || o->dist == NONE) continue;
+        uint64_t sum = (uint64_t)e->dist + o->dist;
+        if (sum > limit) continue;
+        if (nc == cc) {
+            cc = cc ? cc * 2 : 256;
+            c = realloc(c, sizeof(cand_t) * cc);
+        }
+        c[nc++] = (cand_t){e->node, (uint32_t)sum};
+    }
+    qsort(c, nc, sizeof(cand_t), cand_cmp);
+    // Hierarchy nodes on the best route's search path give the same route.
+    eset_t onmain;
+    eset_init(&onmain, 256);
+    for (int side = 0; side < 2; side++) {
+        uint32_t x = meet;
+        map_t *m = side ? &r->bm : &r->fm;
+        while (x != NONE) {
+            eset_add(&onmain, x);
+            ent_t *e = map_find(m, x);
+            x = e ? e->parent : NONE;
+        }
+    }
+    eset_t main_edges;
+    eset_init(&main_edges, main->n_edges);
+    for (uint32_t i = 0; i < main->n_edges; i++) eset_add(&main_edges, main->edges[i].edge);
+    eset_t tried;
+    eset_init(&tried, 64);
+    int found = 0, attempts = 0;
+    for (uint32_t i = 0; i < nc && found < max && attempts < 10; i++) {
+        if (eset_has(&onmain, c[i].node)) continue;
+        // Candidates sharing the first hierarchy step on both sides with one
+        // already tried usually give the same route: skip them.
+        ent_t *fe = map_find(&r->fm, c[i].node), *be = map_find(&r->bm, c[i].node);
+        uint32_t sig = mhash((fe ? fe->parent : 0) * 2654435761u ^ (be ? be->parent : 0));
+        if (!eset_add(&tried, sig)) continue;
+        attempts++;
+        em_route_t alt;
+        memset(&alt, 0, sizeof alt);
+        if (!make_route(r, src, dst, c[i].node, c[i].cost, &alt)) continue;
+        // No loops: each edge once.
+        eset_t seen;
+        eset_init(&seen, alt.n_edges);
+        bool loop = false;
+        for (uint32_t k = 0; k < alt.n_edges && !loop; k++) loop = !eset_add(&seen, alt.edges[k].edge);
+        free(seen.k);
+        bool ok = !loop && shared_share(r, &alt, &main_edges) < 0.7;
+        for (int k = 0; k < found && ok; k++) {
+            eset_t other;
+            eset_init(&other, out[k].n_edges);
+            for (uint32_t q = 0; q < out[k].n_edges; q++) eset_add(&other, out[k].edges[q].edge);
+            ok = shared_share(r, &alt, &other) < 0.7;
+            free(other.k);
+        }
+        if (ok) out[found++] = alt;
+        else em_route_free(&alt);
+    }
+    free(c);
+    free(onmain.k);
+    free(main_edges.k);
+    free(tried.k);
+    return found;
 }
 
 void em_route_free(em_route_t *rt) {

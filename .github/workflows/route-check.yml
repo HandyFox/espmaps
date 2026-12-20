@@ -30,6 +30,12 @@ jobs:
         run: |
           /usr/bin/time -v tools/target/release/em-route-build in.osm.pbf out.emrt --verify ${{ inputs.verify }} --tests out.tests 400 2> out.log
           grep -E "^\[|Maximum resident|Elapsed" out.log
+      - name: Device code on the output
+        run: |
+          cmake -S core -B build/core -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/core -j
+          ./build/core/test_route out.emrt out.tests
+          ./build/core/test_guide out.emrt 80
       - uses: actions/upload-artifact@v4
         with:
           name: route-check

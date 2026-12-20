@@ -16,6 +16,119 @@ typedef struct {
     uint32_t first_pt;  // first shape point of the leg
 } leg_t;
 
+static const em_camera_t *g_cams;
+static int g_ncams;
+
+void em_guide_set_cameras(const em_camera_t *cams, int n) {
+    g_cams = cams;
+    g_ncams = n;
+}
+
+static uint16_t lane_bit(const char *t, int len) {
+    static const struct {
+        const char *s;
+        uint16_t b;
+    } map[] = {{"through", EM_LANE_THROUGH},
+               {"left", EM_LANE_LEFT},
+               {"slight_left", EM_LANE_SLIGHT_LEFT},
+               {"sharp_left", EM_LANE_SHARP_LEFT},
+               {"right", EM_LANE_RIGHT},
+               {"slight_right", EM_LANE_SLIGHT_RIGHT},
+               {"sharp_right", EM_LANE_SHARP_RIGHT},
+               {"reverse", EM_LANE_UTURN},
+               {"merge_to_left", EM_LANE_MERGE},
+               {"merge_to_right", EM_LANE_MERGE}};
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
+        if ((int)strlen(map[i].s) == len && strncmp(map[i].s, t, len) == 0) return map[i].b;
+    return 0;  // "none" and unknown values
+}
+
+// Arrows that fit a maneuver, best first.
+static int wanted_arrows(em_mtype_t t, uint16_t *pref) {
+    switch (t) {
+        case EM_M_STRAIGHT:
+            pref[0] = EM_LANE_THROUGH;
+            return 1;
+        case EM_M_LEFT:
+            pref[0] = EM_LANE_LEFT;
+            pref[1] = EM_LANE_SHARP_LEFT | EM_LANE_SLIGHT_LEFT;
+            return 2;
+        case EM_M_RIGHT:
+            pref[0] = EM_LANE_RIGHT;
+            pref[1] = EM_LANE_SHARP_RIGHT | EM_LANE_SLIGHT_RIGHT;
+            return 2;
+        case EM_M_SHARP_LEFT:
+            pref[0] = EM_LANE_SHARP_LEFT;
+            pref[1] = EM_LANE_LEFT;
+            return 2;
+        case EM_M_SHARP_RIGHT:
+            pref[0] = EM_LANE_SHARP_RIGHT;
+            pref[1] = EM_LANE_RIGHT;
+            return 2;
+        case EM_M_SLIGHT_LEFT:
+        case EM_M_KEEP_LEFT:
+        case EM_M_RAMP_LEFT:
+            pref[0] = EM_LANE_SLIGHT_LEFT;
+            pref[1] = EM_LANE_LEFT;
+            return 2;
+        case EM_M_SLIGHT_RIGHT:
+        case EM_M_KEEP_RIGHT:
+        case EM_M_RAMP_RIGHT:
+            pref[0] = EM_LANE_SLIGHT_RIGHT;
+            pref[1] = EM_LANE_RIGHT;
+            return 2;
+        case EM_M_UTURN:
+            pref[0] = EM_LANE_UTURN;
+            pref[1] = EM_LANE_LEFT;
+            return 2;
+        default:
+            return 0;
+    }
+}
+
+int em_parse_lanes(const char *s, em_mtype_t want, em_lane_t *out, int max) {
+    if (!s || !s[0]) return 0;
+    int n = 0;
+    bool any_marked = false;
+    const char *p = s;
+    for (;;) {
+        const char *e = strchr(p, '|');
+        int len = e ? (int)(e - p) : (int)strlen(p);
+        if (n == max) return 0;  // more lanes than we can draw
+        uint16_t dirs = 0;
+        const char *q = p;
+        while (q < p + len) {
+            const char *sc = memchr(q, ';', (size_t)(p + len - q));
+            int tl = sc ? (int)(sc - q) : (int)(p + len - q);
+            dirs |= lane_bit(q, tl);
+            q += tl + 1;
+        }
+        if (dirs) any_marked = true;
+        out[n].dirs = dirs;
+        out[n].use = 0;
+        n++;
+        if (!e) break;
+        p = e + 1;
+    }
+    if (!any_marked) return 0;
+    // Unmarked lanes go straight.
+    for (int i = 0; i < n; i++)
+        if (!out[i].dirs) out[i].dirs = EM_LANE_THROUGH;
+    uint16_t pref[2];
+    int np = wanted_arrows(want, pref);
+    int good = 0;
+    for (int k = 0; k < np && !good; k++)
+        for (int i = 0; i < n; i++)
+            if (out[i].dirs & pref[k]) {
+                uint16_t m = out[i].dirs & pref[k];
+                out[i].use = m & (uint16_t)(-(int16_t)m);  // lowest matching bit
+                good++;
+            }
+    // Lanes are only worth showing when some, but not all, fit.
+    if (!good || good == n) return 0;
+    return n;
+}
+
 static bool is_highway(const leg_t *l) { return l->e.cls <= EM_CLASS_TRUNK && !(l->e.flags & EM_F_LINK); }
 static bool is_link(const leg_t *l) { return (l->e.flags & EM_F_LINK) != 0; }
 
@@ -191,9 +304,26 @@ bool em_guide_init(em_guide_t *g, em_router_t *r, em_route_t *rt) {
     else snprintf(m->text, sizeof m->text, "Head %s", compass(b0));
     snprintf(prev_name, sizeof prev_name, "%s", name);
 
+    int via_k = 0;
     for (uint32_t i = 0; i + 1 < n; i++) {
         leg_t *a = &L[i], *b = &L[i + 1];
         uint32_t jp = b->first_pt;
+        if (via_k < (int)R->n_via && i + 1 == R->via_edge[via_k]) {
+            // An intermediate stop: no junction analysis across it.
+            uint32_t vp = R->via_pt[via_k] < R->n_pts ? R->via_pt[via_k] : R->n_pts - 1;
+            m = push(g, &cap);
+            m->type = EM_M_WAYPOINT;
+            m->pt = vp;
+            m->at_m = R->dist[vp];
+            m->at_s = g->cum_s[vp];
+            m->stop = (int8_t)(via_k + 1);
+            snprintf(m->text, sizeof m->text, "Arrive at stop %d", via_k + 1);
+            road_name(b, name, sizeof name);
+            snprintf(m->road, sizeof m->road, "%s", name);
+            snprintf(prev_name, sizeof prev_name, "%s", name);
+            via_k++;
+            continue;
+        }
         float in_b = bearing_at(R, jp, -1), out_b = bearing_at(R, jp, 1);
         float ang = (float)em_angle_diff(in_b, out_b);
         float aa = fabsf(ang);
@@ -314,6 +444,11 @@ bool em_guide_init(em_guide_t *g, em_router_t *r, em_route_t *rt) {
         snprintf(m->road, sizeof m->road, "%s", name);
         snprintf(m->text, sizeof m->text, "%s", text);
         snprintf(m->toward, sizeof m->toward, "%s", toward);
+        // Lanes on the approach (the last stretch before the junction).
+        char lanes[128];
+        em_router_lanes(r, R->edges[i].edge, L[i].rev, lanes, sizeof lanes);
+        if (!lanes[0] && i > 0 && a->e.len_dm < 600) em_router_lanes(r, R->edges[i - 1].edge, L[i - 1].rev, lanes, sizeof lanes);
+        m->n_lanes = (uint8_t)em_parse_lanes(lanes, type, m->lanes, EM_MAX_LANES);
     }
     // Junctions a few meters apart (divided roads, short connectors) read as one maneuver.
     static const char *verbs2[] = {"", "Continue", "Slight left", "Slight right", "Turn left", "Turn right",
@@ -350,7 +485,55 @@ bool em_guide_init(em_guide_t *g, em_router_t *r, em_route_t *rt) {
     m->at_s = g->cum_s[R->n_pts - 1];
     snprintf(m->text, sizeof m->text, "Arrive at your destination");
     main_road(L, n, g->via, sizeof g->via);
+    // Speed limits per route edge.
+    g->limits = calloc(n, 1);
+    if (g->limits)
+        for (uint32_t i = 0; i < n; i++) g->limits[i] = (uint8_t)em_router_speed_limit(r, R->edges[i].edge, L[i].rev);
     free(L);
+    // Cameras within 20 m of the route (cameras are sorted by latitude).
+    if (g_cams && g_ncams > 0) {
+        const double M = EM_EARTH_R * EM_DEG2RAD;
+        const double pad = 20.0;
+        int capc = 0;
+        for (uint32_t k = 0; k + 1 < R->n_pts; k++) {
+            int32_t la0 = R->lat[k] < R->lat[k + 1] ? R->lat[k] : R->lat[k + 1];
+            int32_t la1 = R->lat[k] < R->lat[k + 1] ? R->lat[k + 1] : R->lat[k];
+            int32_t lo0 = R->lon[k] < R->lon[k + 1] ? R->lon[k] : R->lon[k + 1];
+            int32_t lo1 = R->lon[k] < R->lon[k + 1] ? R->lon[k + 1] : R->lon[k];
+            double coslat = cos(R->lat[k] * 1e-7 * EM_DEG2RAD);
+            int32_t dla = (int32_t)(pad / M * 1e7) + 1, dlo = (int32_t)(pad / (M * (coslat > 0.1 ? coslat : 0.1)) * 1e7) + 1;
+            // first camera with lat >= la0 - dla
+            int lo = 0, hi = g_ncams;
+            while (lo < hi) {
+                int mid = (lo + hi) / 2;
+                if (g_cams[mid].lat < la0 - dla) lo = mid + 1;
+                else hi = mid;
+            }
+            for (int c = lo; c < g_ncams && g_cams[c].lat <= la1 + dla; c++) {
+                if (g_cams[c].lon < lo0 - dlo || g_cams[c].lon > lo1 + dlo) continue;
+                double cx = g_cams[c].lon * 1e-7, cy = g_cams[c].lat * 1e-7;
+                double ax = (R->lon[k] * 1e-7 - cx) * coslat * M, ay = (R->lat[k] * 1e-7 - cy) * M;
+                double bx = (R->lon[k + 1] * 1e-7 - cx) * coslat * M, by = (R->lat[k + 1] * 1e-7 - cy) * M;
+                double vx = bx - ax, vy = by - ay, l2 = vx * vx + vy * vy;
+                double t = l2 > 0 ? -(ax * vx + ay * vy) / l2 : 0;
+                if (t < 0) t = 0;
+                if (t > 1) t = 1;
+                double px = ax + vx * t, py = ay + vy * t;
+                if (px * px + py * py > pad * pad) continue;
+                float at = R->dist[k] + (float)(t * sqrt(l2));
+                // the same camera near several segments: keep one
+                bool dup = false;
+                for (int q = g->ncams - 1; q >= 0 && q >= g->ncams - 8; q--)
+                    if (fabsf(g->cams[q].at_m - at) < 30) dup = true;
+                if (dup) continue;
+                if (g->ncams == capc) {
+                    capc = capc ? capc * 2 : 16;
+                    g->cams = realloc(g->cams, sizeof(em_route_camera_t) * capc);
+                }
+                g->cams[g->ncams++] = (em_route_camera_t){at, g_cams[c].kind, g_cams[c].limit_mph};
+            }
+        }
+    }
     g->next = g->nm > 1 ? 1 : 0;
     return true;
 }
@@ -359,6 +542,8 @@ void em_guide_free(em_guide_t *g) {
     em_route_free(&g->route);
     free(g->m);
     free(g->cum_s);
+    free(g->limits);
+    free(g->cams);
     memset(g, 0, sizeof *g);
 }
 
@@ -424,6 +609,31 @@ void em_guide_update(em_guide_t *g, double lat, double lon, float heading, float
     if (st->to_next_m < 0) st->to_next_m = 0;
     if (st->remaining_m < 25 && g->off_m < 60) g->arrived = true;
     st->arrived = g->arrived;
+    // Speed limit of the edge under the car.
+    uint32_t ei = R->pt_edge[best_k];
+    st->limit_mph = (g->limits && ei < R->n_edges) ? g->limits[ei] : 0;
+    // Next camera ahead.
+    for (int c = 0; c < g->ncams; c++) {
+        float d = g->cams[c].at_m - g->progress_m;
+        if (d < -10) continue;
+        if (d <= 500) {
+            st->cam_kind = g->cams[c].kind;
+            st->cam_limit_mph = g->cams[c].limit_mph;
+            st->cam_dist_m = d < 0 ? 0 : d;
+        }
+        break;
+    }
+    // Intermediate stops.
+    for (uint32_t v = 0; v < R->n_via; v++) {
+        uint32_t vp = R->via_pt[v] < R->n_pts ? R->via_pt[v] : R->n_pts - 1;
+        if (R->dist[vp] <= g->progress_m + 25) {
+            st->stops_passed = (int)v + 1;
+            continue;
+        }
+        st->to_stop_m = R->dist[vp] - g->progress_m;
+        st->to_stop_s = g->cum_s[vp] - cs;
+        break;
+    }
 }
 
 void em_format_distance(float meters, char *out, int len) {
@@ -467,6 +677,7 @@ const char *em_maneuver_icon(em_mtype_t t) {
         case EM_M_ROUNDABOUT: return ICON_ROUNDABOUT_RIGHT;
         case EM_M_FERRY: return ICON_DIRECTIONS_BUS;
         case EM_M_ARRIVE: return ICON_FLAG;
+        case EM_M_WAYPOINT: return ICON_FLAG;
     }
     return ICON_STRAIGHT;
 }

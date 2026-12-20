@@ -28,7 +28,27 @@ typedef enum {
     EM_M_ROUNDABOUT,
     EM_M_FERRY,
     EM_M_ARRIVE,
+    EM_M_WAYPOINT,  // reach an intermediate stop
 } em_mtype_t;
+
+// Lane arrows (bits of em_lane_t.dirs).
+enum {
+    EM_LANE_THROUGH = 1,
+    EM_LANE_LEFT = 2,
+    EM_LANE_SLIGHT_LEFT = 4,
+    EM_LANE_SHARP_LEFT = 8,
+    EM_LANE_RIGHT = 16,
+    EM_LANE_SLIGHT_RIGHT = 32,
+    EM_LANE_SHARP_RIGHT = 64,
+    EM_LANE_UTURN = 128,
+    EM_LANE_MERGE = 256,
+};
+#define EM_MAX_LANES 10
+
+typedef struct {
+    uint16_t dirs;  // EM_LANE_* bits painted on the lane (0 = unmarked)
+    uint16_t use;   // the arrow to highlight when the lane is right for the maneuver, else 0
+} em_lane_t;
 
 typedef struct {
     em_mtype_t type;
@@ -40,7 +60,17 @@ typedef struct {
     char road[72];      // road taken ("Main Street", "I-95 N")
     char text[128];     // full instruction ("Turn left onto Main Street")
     char toward[72];    // signs ("toward Baltimore")
+    uint8_t n_lanes;    // lane guidance (0 = none), left to right
+    em_lane_t lanes[EM_MAX_LANES];
+    int8_t stop;        // EM_M_WAYPOINT: stop number (1 = first)
 } em_maneuver_t;
+
+// A speed or red-light camera on the route.
+typedef struct {
+    float at_m;
+    uint8_t kind;  // EM_CAM_*
+    uint8_t limit_mph;
+} em_route_camera_t;
 
 typedef struct {
     em_route_t route;
@@ -48,6 +78,9 @@ typedef struct {
     int nm;
     char via[72];      // the road covering most of the route ("I-80", "Main Street")
     float *cum_s;      // travel time at each shape point
+    uint8_t *limits;   // posted speed limit (mph) per route edge, 0 unknown
+    em_route_camera_t *cams;
+    int ncams;
     // progress
     uint32_t seg;       // current shape segment
     float progress_m;   // along the route
@@ -69,7 +102,20 @@ typedef struct {
     bool arrived;
     double snap_lat, snap_lon;  // the fix snapped onto the route
     float route_bearing;        // route direction at the snap point
+    int limit_mph;              // posted limit where the car is (0 unknown)
+    int cam_kind;               // next camera within 500 m (0 none)
+    int cam_limit_mph;
+    float cam_dist_m;
+    int stops_passed;           // intermediate stops already reached
+    float to_stop_m, to_stop_s; // to the next intermediate stop (if any left)
 } em_guide_state_t;
+
+// Cameras to look for along routes (kept by the caller, sorted by latitude
+// as the routing file stores them).
+void em_guide_set_cameras(const em_camera_t *cams, int n);
+
+// Parses a turn:lanes value; `want` is the maneuver; returns the lane count.
+int em_parse_lanes(const char *s, em_mtype_t want, em_lane_t *out, int max);
 
 // Feeds a GPS fix. speed in m/s, heading in degrees (< 0 unknown).
 void em_guide_update(em_guide_t *g, double lat, double lon, float heading, float speed, em_guide_state_t *st);
