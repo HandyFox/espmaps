@@ -196,6 +196,50 @@ static int other_options(em_router_t *r, uint32_t node, uint32_t a, uint32_t b, 
     return cnt;
 }
 
+// Bearing of an edge leaving `node` (looking ~15 m along it).
+static bool leave_bearing(em_router_t *r, uint32_t id, const em_edge_t *e, uint32_t node, float *out) {
+    static int32_t la[512], lo[512];
+    int n = em_router_edge_shape(r, id, la, lo, 512);
+    if (n < 2) return false;
+    bool fwd = e->from == node;
+    int i0 = fwd ? 0 : n - 1, step = fwd ? 1 : -1;
+    int k = i0 + step;
+    while (k + step >= 0 && k + step < n &&
+           em_haversine_m(la[i0] * 1e-7, lo[i0] * 1e-7, la[k] * 1e-7, lo[k] * 1e-7) < 15)
+        k += step;
+    *out = (float)em_bearing(la[i0] * 1e-7, lo[i0] * 1e-7, la[k] * 1e-7, lo[k] * 1e-7);
+    return true;
+}
+
+// A real fork: another freeway or ramp branch leaving `node` within 50
+// degrees of the direction we arrive in (side streets and, when we stay on
+// the freeway, exit ramps don't count). Gives the branch's turn angle.
+static bool fork_branch(em_router_t *r, uint32_t node, uint32_t a, uint32_t b, float in_b, bool ramps_count,
+                        float *branch_ang) {
+    uint32_t ids[32];
+    int n = em_router_node_edges(r, node, ids, 32);
+    bool found = false;
+    float best = 1e9f;
+    for (int i = 0; i < n; i++) {
+        if (ids[i] == a || ids[i] == b) continue;
+        em_edge_t e;
+        if (!em_router_edge(r, ids[i], &e)) continue;
+        bool out = (e.from == node && (e.flags & EM_F_FWD)) || (e.to == node && (e.flags & EM_F_BWD));
+        if (!out) continue;
+        bool link = (e.flags & EM_F_LINK) != 0, hw = e.cls <= EM_CLASS_TRUNK && !link;
+        if (!(hw || (link && ramps_count))) continue;
+        float bb;
+        if (!leave_bearing(r, ids[i], &e, node, &bb)) continue;
+        float d = (float)em_angle_diff(in_b, bb);
+        if (fabsf(d) < 50 && fabsf(d) < fabsf(best)) {
+            best = d;
+            found = true;
+        }
+    }
+    if (found) *branch_ang = best;
+    return found;
+}
+
 // The road that covers the most distance: freeways by their first number
 // ("I-80" for "I-80;US-30"), other roads by name.
 static void main_road(const leg_t *L, uint32_t n, char *out, int len) {
@@ -360,6 +404,7 @@ bool em_guide_init(em_guide_t *g, em_router_t *r, em_route_t *rt) {
             }
         }
         int others = other_options(r, a->end_node, R->edges[i].edge, R->edges[i + 1].edge, false);
+        float fork_ang = 0;
         bool name_changed = name[0] && strcmp(name, prev_name) != 0;
         em_mtype_t type = EM_M_STRAIGHT;
         char text[128] = "", toward[72] = "";
@@ -426,14 +471,18 @@ bool em_guide_init(em_guide_t *g, em_router_t *r, em_route_t *rt) {
             else snprintf(text, sizeof text, "Take the ramp%s%s", toward[0] ? " " : "", toward);
             snprintf(name, sizeof name, "%s", target);
             emit = true;
-        } else if (others > 0 && aa < 35 && (is_link(a) || is_highway(a)) && (is_link(b) || is_highway(b))) {
-            // fork on freeways and ramps
-            type = ang < 0 ? EM_M_KEEP_LEFT : EM_M_KEEP_RIGHT;
+        } else if (others > 0 && aa < 35 && (is_link(a) || is_highway(a)) && (is_link(b) || is_highway(b)) &&
+                   fork_branch(r, a->end_node, R->edges[i].edge, R->edges[i + 1].edge, in_b, is_link(b), &fork_ang)) {
+            // fork on freeways and ramps: keep to the side away from the other branch
+            bool left = ang < fork_ang;
+            type = left ? EM_M_KEEP_LEFT : EM_M_KEEP_RIGHT;
             if (b->dest[0]) snprintf(toward, sizeof toward, "toward %s", b->dest);
-            if (name[0] && strcmp(name, prev_name) == 0) snprintf(text, sizeof text, "Keep %s to stay on %s", ang < 0 ? "left" : "right", name);
-            else if (name[0]) snprintf(text, sizeof text, "Keep %s onto %s", ang < 0 ? "left" : "right", name);
-            else snprintf(text, sizeof text, "Keep %s%s%s", ang < 0 ? "left" : "right", toward[0] ? " " : "", toward);
+            if (name[0] && strcmp(name, prev_name) == 0) snprintf(text, sizeof text, "Keep %s to stay on %s", left ? "left" : "right", name);
+            else if (name[0]) snprintf(text, sizeof text, "Keep %s onto %s", left ? "left" : "right", name);
+            else snprintf(text, sizeof text, "Keep %s%s%s", left ? "left" : "right", toward[0] ? " " : "", toward);
             emit = true;
+        } else if (aa < 35 && is_highway(a) && is_highway(b) && !name_changed) {
+            // staying on the freeway / expressway past exits and cross streets
         } else {
             bool turn = aa >= 40 || (aa >= 20 && others > 0 && name_changed);
             if (others == 0 && !name_changed) turn = false;  // the road just bends
@@ -448,7 +497,7 @@ bool em_guide_init(em_guide_t *g, em_router_t *r, em_route_t *rt) {
                 else if (name[0]) snprintf(text, sizeof text, "%s onto %s", verbs[type], name);
                 else snprintf(text, sizeof text, "%s", verbs[type]);
                 emit = true;
-            } else if (name_changed && others > 0) {
+            } else if (name_changed && others > 0 && !is_link(a) && !is_link(b)) {
                 type = EM_M_STRAIGHT;
                 snprintf(text, sizeof text, "Continue onto %s", name);
                 emit = true;

@@ -92,8 +92,15 @@ int main(int argc, char **argv) {
             double la = g2.route.lat[mid] * 1e-7 + 0.0014, lo = g2.route.lon[mid] * 1e-7;
             // only test detours that really are away from every part of the route
             double nearest = 1e9;
-            for (uint32_t k = 0; k < g2.route.n_pts; k++) {
-                double d = em_haversine_m(la, lo, g2.route.lat[k] * 1e-7, g2.route.lon[k] * 1e-7);
+            const double M = EM_EARTH_R * EM_DEG2RAD;
+            double coslat = cos(la * EM_DEG2RAD);
+            for (uint32_t k = 0; k + 1 < g2.route.n_pts; k++) {  // distance to each segment
+                double ax = (g2.route.lon[k] * 1e-7 - lo) * coslat * M, ay = (g2.route.lat[k] * 1e-7 - la) * M;
+                double bx = (g2.route.lon[k + 1] * 1e-7 - lo) * coslat * M, by = (g2.route.lat[k + 1] * 1e-7 - la) * M;
+                double vx = bx - ax, vy = by - ay, l2 = vx * vx + vy * vy;
+                double t = l2 > 0 ? -(ax * vx + ay * vy) / l2 : 0;
+                t = t < 0 ? 0 : t > 1 ? 1 : t;
+                double px = ax + vx * t, py = ay + vy * t, d = sqrt(px * px + py * py);
                 if (d < nearest) nearest = d;
             }
             for (int k = 0; k < 4; k++) em_guide_update(&g2, la, lo, -1, 10, &st);
