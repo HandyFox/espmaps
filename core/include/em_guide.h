@@ -62,6 +62,8 @@ typedef struct {
     char toward[72];    // signs ("toward Baltimore")
     uint8_t n_lanes;    // lane guidance (0 = none), left to right
     em_lane_t lanes[EM_MAX_LANES];
+    bool lanes_done;    // looked up yet (done near the car, as the route is driven)
+    uint32_t approach;  // route edge index just before the junction
     int8_t stop;        // EM_M_WAYPOINT: stop number (1 = first)
 } em_maneuver_t;
 
@@ -78,6 +80,7 @@ typedef struct {
     int nm;
     char via[72];      // the road covering most of the route ("I-80", "Main Street")
     float *cum_s;      // travel time at each shape point
+    em_router_t *router;  // for lane lookups ahead of the car
     uint8_t *limits;   // posted speed limit (mph) per route edge, 0 unknown
     em_route_camera_t *cams;
     int ncams;

@@ -246,8 +246,29 @@ static void main_road(const leg_t *L, uint32_t n, char *out, int len) {
     free(a);
 }
 
+// Lanes on the approach to maneuver k (the last stretch before the junction).
+static void fill_lanes(em_guide_t *g, int k) {
+    em_maneuver_t *m = &g->m[k];
+    if (m->lanes_done) return;
+    m->lanes_done = true;
+    m->n_lanes = 0;
+    if (!g->router || m->type == EM_M_DEPART || m->type == EM_M_ARRIVE || m->type == EM_M_WAYPOINT) return;
+    em_route_t *R = &g->route;
+    uint32_t i = m->approach;
+    if (i >= R->n_edges) return;
+    char lanes[128];
+    em_router_lanes(g->router, R->edges[i].edge, R->edges[i].reverse, lanes, sizeof lanes);
+    if (!lanes[0] && i > 0) {
+        em_edge_t e;
+        if (em_router_edge(g->router, R->edges[i].edge, &e) && e.len_dm < 600)
+            em_router_lanes(g->router, R->edges[i - 1].edge, R->edges[i - 1].reverse, lanes, sizeof lanes);
+    }
+    m->n_lanes = (uint8_t)em_parse_lanes(lanes, m->type, m->lanes, EM_MAX_LANES);
+}
+
 bool em_guide_init(em_guide_t *g, em_router_t *r, em_route_t *rt) {
     memset(g, 0, sizeof *g);
+    g->router = r;
     g->route = *rt;
     memset(rt, 0, sizeof *rt);
     em_route_t *R = &g->route;
@@ -444,11 +465,7 @@ bool em_guide_init(em_guide_t *g, em_router_t *r, em_route_t *rt) {
         snprintf(m->road, sizeof m->road, "%s", name);
         snprintf(m->text, sizeof m->text, "%s", text);
         snprintf(m->toward, sizeof m->toward, "%s", toward);
-        // Lanes on the approach (the last stretch before the junction).
-        char lanes[128];
-        em_router_lanes(r, R->edges[i].edge, L[i].rev, lanes, sizeof lanes);
-        if (!lanes[0] && i > 0 && a->e.len_dm < 600) em_router_lanes(r, R->edges[i - 1].edge, L[i - 1].rev, lanes, sizeof lanes);
-        m->n_lanes = (uint8_t)em_parse_lanes(lanes, type, m->lanes, EM_MAX_LANES);
+        m->approach = i;
     }
     // Junctions a few meters apart (divided roads, short connectors) read as one maneuver.
     static const char *verbs2[] = {"", "Continue", "Slight left", "Slight right", "Turn left", "Turn right",
@@ -535,6 +552,8 @@ bool em_guide_init(em_guide_t *g, em_router_t *r, em_route_t *rt) {
         }
     }
     g->next = g->nm > 1 ? 1 : 0;
+    // Lanes for the first stretch now; the rest as the car gets near.
+    for (int k = 0; k < g->nm && g->m[k].at_m < 20000; k++) fill_lanes(g, k);
     return true;
 }
 
@@ -605,6 +624,7 @@ void em_guide_update(em_guide_t *g, double lat, double lon, float heading, float
     while (g->next < g->nm && g->m[g->next].at_m <= g->progress_m + 3) g->next++;
     if (g->next >= g->nm) g->next = g->nm - 1;
     st->next = g->next;
+    for (int k = g->next; k < g->nm && k < g->next + 3; k++) fill_lanes(g, k);
     st->to_next_m = g->m[g->next].at_m - g->progress_m;
     if (st->to_next_m < 0) st->to_next_m = 0;
     if (st->remaining_m < 25 && g->off_m < 60) g->arrived = true;
