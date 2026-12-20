@@ -89,8 +89,11 @@ esptool.py --chip esp32p4 write_flash 0x0 espmaps-merged.bin
 
 ### 2. Put the map data on the SD card
 
-Format the card as **exFAT** (or FAT32), then run the download script from the
-newest **Map data** release (`data-...`):
+Format the card as **exFAT** (or FAT32), then download the script for your
+computer from this repository's `scripts` folder
+([get-maps.ps1](https://raw.githubusercontent.com/HandyFox/espmaps/main/scripts/get-maps.ps1) for Windows,
+[get-maps.sh](https://raw.githubusercontent.com/HandyFox/espmaps/main/scripts/get-maps.sh) for macOS / Linux)
+and run it. It fetches the newest **Map data** release (`data-...`):
 
 - Windows: `powershell -ExecutionPolicy Bypass -File get-maps.ps1 E:`
 - macOS / Linux: `bash get-maps.sh /Volumes/SDCARD`
@@ -105,7 +108,7 @@ espmaps/
   maps/      xx.pmtiles per state, world.pmtiles
   search/    xx.emsx per state, us-areas.emsx
   route/     us.emrt.000, us.emrt.001, ...
-  user/      settings and recent searches (made by the device)
+  user/      settings, recent searches, saved places, trip (made by the device)
   config.txt (optional, GPS pins)
 ```
 
