@@ -15,22 +15,39 @@ if (-not (Test-Path $Sd)) { Write-Host "SD card folder $Sd not found"; exit 1 }
 $Root = Join-Path $Sd "espmaps"
 foreach ($d in "maps", "search", "route", "user") { New-Item -ItemType Directory -Force -Path (Join-Path $Root $d) | Out-Null }
 
-$Tag = $env:ESPMAPS_TAG
-if (-not $Tag) {
-    $rels = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases?per_page=50"
-    $Tag = ($rels | Where-Object { $_.tag_name -like "data-*" -and -not $_.draft } | Select-Object -First 1).tag_name
-}
+$rels = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases?per_page=50"
+$dataTags = @($rels | Where-Object { $_.tag_name -like "data-*" -and -not $_.draft } | ForEach-Object { $_.tag_name })
+$Tag = if ($env:ESPMAPS_TAG) { $env:ESPMAPS_TAG } else { $dataTags | Select-Object -First 1 }
 if (-not $Tag) { Write-Host "No map data release found in $Repo"; exit 1 }
 Write-Host "Map data release: $Tag"
 $Base = "https://github.com/$Repo/releases/download/$Tag"
 $Manifest = Join-Path $Root "manifest.tsv"
 curl.exe -sSfL -o $Manifest "$Base/manifest.tsv"
 if ($LASTEXITCODE -ne 0) { Write-Host "Could not download the manifest"; exit 1 }
+# Every file with the release it comes from. A release built without routing
+# takes the route files from the newest release that has them.
+$files = @()
+foreach ($line in Get-Content $Manifest) { if ($line) { $files += ,@($line, $Base) } }
+if (-not ($files | Where-Object { $_[0] -like "route/*" })) {
+    foreach ($t in $dataTags) {
+        if ($t -eq $Tag) { continue }
+        $tmp = Join-Path $Root "manifest-routing.tsv"
+        curl.exe -sSfL -o $tmp "https://github.com/$Repo/releases/download/$t/manifest.tsv"
+        if ($LASTEXITCODE -ne 0) { continue }
+        $routeLines = @(Get-Content $tmp | Where-Object { $_ -like "route/*" })
+        Remove-Item $tmp
+        if ($routeLines.Count -gt 0) {
+            Write-Host "Routing from release: $t"
+            foreach ($l in $routeLines) { $files += ,@($l, "https://github.com/$Repo/releases/download/$t") }
+            break
+        }
+    }
+}
 
 $want = $States.ToLower().Split(",") | ForEach-Object { $_.Trim() }
 $total = 0; $count = 0; $failed = 0
-foreach ($line in Get-Content $Manifest) {
-    if (-not $line) { continue }
+foreach ($entry in $files) {
+    $line = $entry[0]; $from = $entry[1]
     $f = $line.Split("`t")
     $path = $f[0]; $asset = $f[1]; $size = [int64]$f[2]; $sum = $f[3]
     if ($States -ne "all") {
@@ -42,8 +59,8 @@ foreach ($line in Get-Content $Manifest) {
     $count++; $total += $size
     if ((Test-Path $dest) -and ((Get-Item $dest).Length -eq $size)) { Write-Host "ok        $path"; continue }
     Write-Host ("download  {0} ({1} MB)" -f $path, [int]($size / 1MB))
-    curl.exe -sSfL --retry 5 -C - -o $dest "$Base/$asset"
-    if ($LASTEXITCODE -ne 0) { curl.exe -sSfL --retry 5 -o $dest "$Base/$asset" }
+    curl.exe -sSfL --retry 5 -C - -o $dest "$from/$asset"
+    if ($LASTEXITCODE -ne 0) { curl.exe -sSfL --retry 5 -o $dest "$from/$asset" }
     $h = (Get-FileHash -Algorithm SHA256 $dest).Hash.ToLower()
     if ($h -ne $sum) { Write-Host "CHECKSUM MISMATCH: $path (run the script again)"; Remove-Item $dest; $failed++ }
 }

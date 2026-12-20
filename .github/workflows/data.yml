@@ -227,7 +227,7 @@ jobs:
     needs: [prepare, packs, national, routing]
     # A release without the routing it was asked to build stays a draft: the
     # download script would otherwise pick it and leave the card without routing.
-    if: ${{ always() && needs.national.result == 'success' && needs.packs.result != 'cancelled' && (needs.routing.result == 'success' || needs.routing.result == 'skipped') }}
+    if: ${{ always() && needs.national.result == 'success' && needs.packs.result != 'cancelled' && (needs.routing.result == 'success' || !inputs.routing) }}
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.prepare.outputs.tag }}

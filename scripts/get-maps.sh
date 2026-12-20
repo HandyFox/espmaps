@@ -16,14 +16,29 @@ fi
 root="$sd/espmaps"
 mkdir -p "$root/maps" "$root/search" "$root/route" "$root/user"
 
-tag="${ESPMAPS_TAG:-}"
-if [ -z "$tag" ]; then
-  tag=$(curl -sSfL "https://api.github.com/repos/$REPO/releases?per_page=50" | grep -o '"tag_name": *"data-[^"]*"' | head -1 | sed 's/.*"\(data-[^"]*\)"/\1/')
-fi
+# Published data releases, newest first (drafts are skipped).
+tags=$(curl -sSfL "https://api.github.com/repos/$REPO/releases?per_page=50" | tr ',' '\n' |
+  awk -F'"' '/"tag_name"/ {t=$4} /"draft"/ {if ($0 ~ /false/ && t ~ /^data-/) print t}' || true)
+tag="${ESPMAPS_TAG:-$(echo "$tags" | head -1)}"
 [ -n "$tag" ] || { echo "No map data release found in $REPO"; exit 1; }
 echo "Map data release: $tag"
 base="https://github.com/$REPO/releases/download/$tag"
 curl -sSfL -o "$root/manifest.tsv" "$base/manifest.tsv"
+# Every file with the release it comes from. A release built without routing
+# takes the route files from the newest release that has them.
+list="$root/.files.tsv"
+awk -F'\t' -v b="$base" 'NF>=4 {print $0 "\t" b}' "$root/manifest.tsv" > "$list"
+if ! grep -q '^route/' "$root/manifest.tsv"; then
+  for t in $tags; do
+    [ "$t" = "$tag" ] && continue
+    m=$(curl -sSfL "https://github.com/$REPO/releases/download/$t/manifest.tsv" 2>/dev/null || true)
+    if echo "$m" | grep -q '^route/'; then
+      echo "Routing from release: $t"
+      echo "$m" | grep '^route/' | awk -F'\t' -v b="https://github.com/$REPO/releases/download/$t" 'NF>=4 {print $0 "\t" b}' >> "$list"
+      break
+    fi
+  done
+fi
 
 wanted() {
   local path="$1"
@@ -39,7 +54,7 @@ wanted() {
 sha() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 
 total=0; count=0; failed=0
-while IFS=$'\t' read -r path asset size sum; do
+while IFS=$'\t' read -r path asset size sum from; do
   [ -z "$path" ] && continue
   wanted "$path" || continue
   dest="$root/$path"
@@ -49,11 +64,12 @@ while IFS=$'\t' read -r path asset size sum; do
     continue
   fi
   echo "download  $path ($((size / 1048576)) MB)"
-  curl -sSfL --retry 5 -C - -o "$dest" "$base/$asset" || curl -sSfL --retry 5 -o "$dest" "$base/$asset"
+  curl -sSfL --retry 5 -C - -o "$dest" "$from/$asset" || curl -sSfL --retry 5 -o "$dest" "$from/$asset"
   if [ "$(sha "$dest")" != "$sum" ]; then
     echo "CHECKSUM MISMATCH: $path (run the script again)"; rm -f "$dest"; failed=$((failed + 1))
   fi
-done < "$root/manifest.tsv"
+done < "$list"
+rm -f "$list"
 echo
 echo "$count files, $((total / 1073741824)) GB in $root"
 [ "$failed" = 0 ] && echo "Done. Put the card in the device." || { echo "$failed files failed; run the script again."; exit 1; }
