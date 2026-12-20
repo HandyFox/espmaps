@@ -24,21 +24,23 @@ tag="${ESPMAPS_TAG:-$(echo "$tags" | head -1)}"
 echo "Map data release: $tag"
 base="https://github.com/$REPO/releases/download/$tag"
 curl -sSfL -o "$root/manifest.tsv" "$base/manifest.tsv"
-# Every file with the release it comes from. A release built without routing
-# takes the route files from the newest release that has them.
+# Every file with the release it comes from. A release without maps, search
+# or routing (e.g. a routing-only update) takes that folder from the newest
+# release that has it.
 list="$root/.files.tsv"
 awk -F'\t' -v b="$base" 'NF>=4 {print $0 "\t" b}' "$root/manifest.tsv" > "$list"
-if ! grep -q '^route/' "$root/manifest.tsv"; then
+for folder in maps search route; do
+  grep -q "^$folder/" "$list" && continue
   for t in $tags; do
     [ "$t" = "$tag" ] && continue
     m=$(curl -sSfL "https://github.com/$REPO/releases/download/$t/manifest.tsv" 2>/dev/null || true)
-    if echo "$m" | grep -q '^route/'; then
-      echo "Routing from release: $t"
-      echo "$m" | grep '^route/' | awk -F'\t' -v b="https://github.com/$REPO/releases/download/$t" 'NF>=4 {print $0 "\t" b}' >> "$list"
+    if echo "$m" | grep -q "^$folder/"; then
+      echo "$folder from release: $t"
+      echo "$m" | grep "^$folder/" | awk -F'\t' -v b="https://github.com/$REPO/releases/download/$t" 'NF>=4 {print $0 "\t" b}' >> "$list"
       break
     fi
   done
-fi
+done
 
 wanted() {
   local path="$1"

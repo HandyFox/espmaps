@@ -24,21 +24,23 @@ $Base = "https://github.com/$Repo/releases/download/$Tag"
 $Manifest = Join-Path $Root "manifest.tsv"
 curl.exe -sSfL -o $Manifest "$Base/manifest.tsv"
 if ($LASTEXITCODE -ne 0) { Write-Host "Could not download the manifest"; exit 1 }
-# Every file with the release it comes from. A release built without routing
-# takes the route files from the newest release that has them.
+# Every file with the release it comes from. A release without maps, search
+# or routing (e.g. a routing-only update) takes that folder from the newest
+# release that has it.
 $files = @()
 foreach ($line in Get-Content $Manifest) { if ($line) { $files += ,@($line, $Base) } }
-if (-not ($files | Where-Object { $_[0] -like "route/*" })) {
+foreach ($folder in "maps", "search", "route") {
+    if ($files | Where-Object { $_[0] -like "$folder/*" }) { continue }
     foreach ($t in $dataTags) {
         if ($t -eq $Tag) { continue }
-        $tmp = Join-Path $Root "manifest-routing.tsv"
+        $tmp = Join-Path $Root "manifest-other.tsv"
         curl.exe -sSfL -o $tmp "https://github.com/$Repo/releases/download/$t/manifest.tsv"
         if ($LASTEXITCODE -ne 0) { continue }
-        $routeLines = @(Get-Content $tmp | Where-Object { $_ -like "route/*" })
+        $lines = @(Get-Content $tmp | Where-Object { $_ -like "$folder/*" })
         Remove-Item $tmp
-        if ($routeLines.Count -gt 0) {
-            Write-Host "Routing from release: $t"
-            foreach ($l in $routeLines) { $files += ,@($l, "https://github.com/$Repo/releases/download/$t") }
+        if ($lines.Count -gt 0) {
+            Write-Host "$folder from release: $t"
+            foreach ($l in $lines) { $files += ,@($l, "https://github.com/$Repo/releases/download/$t") }
             break
         }
     }

@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       states:
-        description: "States to build: all, or two-letter codes like dc,md,va"
+        description: "States to build: all, two-letter codes like dc,md,va, or none (a routing-only release; the download scripts take maps and search from the newest release that has them)"
         default: all
       reflectmaps_tag:
         description: "reflectmaps data release to take map and search packs from"
@@ -44,8 +44,10 @@ jobs:
         run: |
           tag="data-$(date -u +%Y%m%d)-${GITHUB_RUN_NUMBER}"
           all=$(gh release view "$RM_TAG" -R "$RM_REPO" --json assets --jq '.assets[].name' | sed -n 's/^\([a-z][a-z]\)-map\.pmtiles$/\1/p' | sort -u)
-          if [ "${{ inputs.states }}" = "all" ]; then sel="$all"; else sel=$(echo "${{ inputs.states }}" | tr ',' '\n' | tr -d ' ' | tr 'A-Z' 'a-z'); fi
-          states=$(printf '%s\n' $sel | jq -R . | jq -cs .)
+          if [ "${{ inputs.states }}" = "all" ]; then sel="$all"
+          elif [ "${{ inputs.states }}" = "none" ]; then sel=""
+          else sel=$(echo "${{ inputs.states }}" | tr ',' '\n' | tr -d ' ' | tr 'A-Z' 'a-z'); fi
+          if [ -z "$(echo $sel)" ]; then states='[]'; else states=$(printf '%s\n' $sel | jq -R . | jq -cs .); fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "states=$states" >> "$GITHUB_OUTPUT"
           echo "Building $tag for: $states"
@@ -66,6 +68,7 @@ jobs:
 
   packs:
     needs: [prepare, tools]
+    if: ${{ inputs.states != 'none' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -108,6 +111,7 @@ jobs:
 
   national:
     needs: [prepare, tools]
+    if: ${{ inputs.states != 'none' }}
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
@@ -150,10 +154,15 @@ jobs:
         run: |
           sudo chown "$USER" /mnt
           url="https://download.geofabrik.de/north-america/${{ matrix.region }}-latest.osm.pbf"
-          for i in 1 2 3 4 5 6 7 8; do
-            curl -sSfL -C - --retry 5 --speed-limit 20000 --speed-time 300 -o "${{ matrix.region }}.osm.pbf" "$url" && break
-            echo "download interrupted, resuming ($i)"; sleep 20
+          # Geofabrik sometimes refuses or throttles GitHub's runners for a
+          # while: back off and resume rather than give up.
+          wait=60
+          for i in $(seq 1 14); do
+            curl -sSfL -C - --retry 3 --speed-limit 20000 --speed-time 300 -o "${{ matrix.region }}.osm.pbf" "$url" && ok=1 && break
+            echo "download interrupted, resuming in ${wait}s ($i)"; sleep $wait
+            wait=$(( wait < 600 ? wait * 2 : 600 ))
           done
+          [ -n "${ok:-}" ] || exit 1
           ls -la /mnt/*.pbf
       - uses: actions/upload-artifact@v4
         with:
@@ -227,7 +236,7 @@ jobs:
     needs: [prepare, packs, national, routing]
     # A release without the routing it was asked to build stays a draft: the
     # download script would otherwise pick it and leave the card without routing.
-    if: ${{ always() && needs.national.result == 'success' && needs.packs.result != 'cancelled' && (needs.routing.result == 'success' || !inputs.routing) }}
+    if: ${{ always() && (inputs.states == 'none' || (needs.national.result == 'success' && needs.packs.result != 'cancelled')) && (needs.routing.result == 'success' || !inputs.routing) }}
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
@@ -245,7 +254,8 @@ jobs:
           total=$(awk -F'\t' '{s+=$3} END {printf "%.1f", s/1e9}' manifest.tsv)
           states=$(sed -n 's/^maps\/\([a-z][a-z]\)\.pmtiles.*/\1/p' manifest.tsv | sort -u | tr '\n' ' ')
           routing="included"
-          grep -q '^route/' manifest.tsv || routing="not in this release (use an earlier release's route files)"
+          grep -q '^route/' manifest.tsv || routing="not in this release (the download scripts take it from the newest release that has it)"
+          [ -n "$states" ] || states="none in this release (the download scripts take maps and search from the newest release that has them)"
           cat > notes.md <<EOF
           SD card data for espmaps, about ${total} GB.
 
