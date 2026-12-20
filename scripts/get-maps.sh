@@ -55,6 +55,10 @@ wanted() {
 
 sha() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 
+# Files verified by checksum, so a rerun (or a newer release with files of
+# the same size) never keeps stale data.
+verified="$root/.verified.tsv"
+touch "$verified"
 total=0; count=0; failed=0
 while IFS=$'\t' read -r path asset size sum from; do
   [ -z "$path" ] && continue
@@ -62,13 +66,20 @@ while IFS=$'\t' read -r path asset size sum from; do
   dest="$root/$path"
   count=$((count + 1)); total=$((total + size))
   if [ -f "$dest" ] && [ "$(wc -c < "$dest" | tr -d ' ')" = "$size" ]; then
-    echo "ok        $path"
-    continue
+    if grep -qxF "$path	$sum" "$verified" || [ "$(sha "$dest")" = "$sum" ]; then
+      grep -qxF "$path	$sum" "$verified" || printf '%s\t%s\n' "$path" "$sum" >> "$verified"
+      echo "ok        $path"
+      continue
+    fi
   fi
   echo "download  $path ($((size / 1048576)) MB)"
-  curl -sSfL --retry 5 -C - -o "$dest" "$from/$asset" || curl -sSfL --retry 5 -o "$dest" "$from/$asset"
-  if [ "$(sha "$dest")" != "$sum" ]; then
-    echo "CHECKSUM MISMATCH: $path (run the script again)"; rm -f "$dest"; failed=$((failed + 1))
+  part="$dest.part"
+  curl -sSfL --retry 5 -C - -o "$part" "$from/$asset" || curl -sSfL --retry 5 -o "$part" "$from/$asset" || true
+  if [ -f "$part" ] && [ "$(sha "$part")" = "$sum" ]; then
+    mv -f "$part" "$dest"
+    printf '%s\t%s\n' "$path" "$sum" >> "$verified"
+  else
+    echo "CHECKSUM MISMATCH: $path (run the script again)"; rm -f "$part"; failed=$((failed + 1))
   fi
 done < "$list"
 rm -f "$list"

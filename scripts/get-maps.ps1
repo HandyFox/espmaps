@@ -47,6 +47,12 @@ foreach ($folder in "maps", "search", "route") {
 }
 
 $want = $States.ToLower().Split(",") | ForEach-Object { $_.Trim() }
+# Files verified by checksum, so a rerun (or a newer release with files of
+# the same size) never keeps stale data.
+$Verified = Join-Path $Root ".verified.tsv"
+if (-not (Test-Path $Verified)) { New-Item -ItemType File -Path $Verified | Out-Null }
+$known = @{}
+foreach ($v in Get-Content $Verified) { if ($v) { $known[$v] = $true } }
 $total = 0; $count = 0; $failed = 0
 foreach ($entry in $files) {
     $line = $entry[0]; $from = $entry[1]
@@ -59,12 +65,25 @@ foreach ($entry in $files) {
     }
     $dest = Join-Path $Root ($path -replace "/", "\")
     $count++; $total += $size
-    if ((Test-Path $dest) -and ((Get-Item $dest).Length -eq $size)) { Write-Host "ok        $path"; continue }
+    $key = "$path`t$sum"
+    if ((Test-Path $dest) -and ((Get-Item $dest).Length -eq $size)) {
+        if ($known.ContainsKey($key) -or (Get-FileHash -Algorithm SHA256 $dest).Hash.ToLower() -eq $sum) {
+            if (-not $known.ContainsKey($key)) { Add-Content $Verified $key; $known[$key] = $true }
+            Write-Host "ok        $path"; continue
+        }
+    }
     Write-Host ("download  {0} ({1} MB)" -f $path, [int]($size / 1MB))
-    curl.exe -sSfL --retry 5 -C - -o $dest "$from/$asset"
-    if ($LASTEXITCODE -ne 0) { curl.exe -sSfL --retry 5 -o $dest "$from/$asset" }
-    $h = (Get-FileHash -Algorithm SHA256 $dest).Hash.ToLower()
-    if ($h -ne $sum) { Write-Host "CHECKSUM MISMATCH: $path (run the script again)"; Remove-Item $dest; $failed++ }
+    $part = "$dest.part"
+    curl.exe -sSfL --retry 5 -C - -o $part "$from/$asset"
+    if ($LASTEXITCODE -ne 0) { curl.exe -sSfL --retry 5 -o $part "$from/$asset" }
+    if ((Test-Path $part) -and (Get-FileHash -Algorithm SHA256 $part).Hash.ToLower() -eq $sum) {
+        Move-Item -Force $part $dest
+        Add-Content $Verified $key; $known[$key] = $true
+    } else {
+        Write-Host "CHECKSUM MISMATCH: $path (run the script again)"
+        if (Test-Path $part) { Remove-Item $part }
+        $failed++
+    }
 }
 Write-Host ""
 Write-Host ("{0} files, {1:N1} GB in {2}" -f $count, ($total / 1GB), $Root)
