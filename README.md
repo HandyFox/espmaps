@@ -23,14 +23,26 @@ with no phone and no internet.
   missing from the data are estimated from their neighbors.
 - **Routes**: fastest car route anywhere in the US, calculated on the device
   in a fraction of a second (contraction hierarchies), with a step list.
+  Up to two alternative routes to pick from (gray on the map), up to three
+  stops along the way, and avoid tolls / highways / ferries (remembered).
 - **Navigation**: heading-up map that follows the car, green turn banner with
-  distance and street, "Then" hint, arrival time and distance left, automatic
-  rerouting when you miss a turn, re-center button, speed.
-- **Also**: long-press the map to drop a pin and get directions there; recent
-  searches; pinch-free zoom buttons and double-tap; compass button.
+  distance and street, lane arrows before turns and exits, "Then" hint,
+  arrival time and distance left, automatic rerouting when you miss a turn
+  (through the stops you haven't reached), re-center button.
+- **Speed**: your speed, the posted speed limit sign, and your speed turns red
+  when you're over the limit. Speed and red-light camera warnings ahead on the
+  route.
+- **Saved places**: Home and Work shortcuts at the top of search, starred
+  places, recent searches.
+- **Trip computer**: distance, driving time, average and top speed (resettable),
+  and an odometer, in the settings panel.
+- **Also**: long-press the map to drop a pin and get directions there;
+  pinch-free zoom buttons and double-tap; compass button.
 
-Not yet: voice prompts, live traffic, turn restrictions (no-left-turn signs),
-lane guidance, speed limits.
+Not yet: voice prompts, live traffic, turn restrictions (no-left-turn signs).
+Speed limits, lanes and cameras come from OpenStreetMap, so coverage varies:
+most highways have speed limits, lane data is common on major roads, and
+camera locations are incomplete.
 
 ## Hardware
 

@@ -4,7 +4,7 @@ All integers are little-endian. Coordinates are degrees x 1e7 (`i32`) unless
 noted. Any file may be split into `name.000`, `name.001`, ... parts; readers
 treat the parts as one file.
 
-## Routing file (`.emrt`), version 1
+## Routing file (`.emrt`), version 2
 
 Built by `tools/em-route-build` from OpenStreetMap; read by
 `core/src/em_route.c`. Nodes are road intersections numbered along a Hilbert
@@ -17,7 +17,7 @@ Header (256 bytes):
 | Offset | Type | Field |
 | --- | --- | --- |
 | 0 | `char[4]` | `EMRT` |
-| 4 | u32 | version (1) |
+| 4 | u32 | version (2; the device also reads version 1 files) |
 | 8 | u32 | node count |
 | 12 | u32 | arc count |
 | 16 | u32 | edge count |
@@ -30,14 +30,21 @@ Header (256 bytes):
 | 128 | i32 x 4 | bounding box: min lat, min lon, max lat, max lon |
 | 144 | u64 | build time (Unix) |
 | 152 | u64 | file size |
+| 160 | u64 x 4 | version 2: offsets of speed limits, lane edges, lane pairs, cameras |
+| 192 | u32 x 3 | version 2: lane edge count, lane pair count, camera count |
 
 Sections:
 
 - **Nodes** (24 bytes): lat, lon, first arc (u32), first adjacency entry (u32),
   forward arc count (u16), backward arc count (u16), adjacency count (u16), 0 (u16).
-- **Arcs** (12 bytes): head node, weight (deciseconds), payload. The payload is
-  an original edge id, or `0x80000000 | middle node` for a shortcut. A
-  shortcut u->w via m unpacks into m's backward arc to u and m's forward arc to w.
+- **Arcs** (12 bytes): head node, weight (deciseconds), payload. Payload bits
+  0-27 are an original edge id, or the middle node for a shortcut (bit 31 set).
+  Bits 28-30 are the avoid flags of the roads the arc covers (1 toll, 2 ferry,
+  4 motorway). A shortcut u->w via m unpacks into the pair of m's arcs (backward
+  to u, forward to w) whose weights add up to the shortcut's and whose flags
+  together equal its flags; two arcs can join the same nodes with different
+  flags. The hierarchy is built so that skipping arcs with avoided flags at
+  query time still gives the exact best route without those roads.
 - **Edges** (28 bytes): from node, to node, length (decimeters), travel time
   (deciseconds), name id, geometry offset (bytes into the geometry section),
   shape point count (u16), road class (u8), flags (u8).
@@ -53,6 +60,14 @@ Sections:
 - **Grid**: (cell key, first entry) pairs sorted by key plus a sentinel, then
   the edge ids of each cell. Cell key = row x 46080 + column at 1/128 degree.
 - **Adjacency**: the edge ids touching each node, used for turn instructions.
+- **Speed limits** (v2): two bytes per edge, the posted limit in mph driving
+  the edge forward and backward (0 = not tagged).
+- **Lane edges** (v2): (edge id, lane pair) sorted by edge id, for edges with
+  `turn:lanes`; **lane pairs**: (forward, backward) name ids of the raw
+  `turn:lanes` strings ("left|through|through;right"), pair 0 = none.
+- **Cameras** (v2, 12 bytes): lat, lon (1e-7 degrees), kind (1 speed,
+  2 red light), limit in mph (0 unknown), 2 bytes padding; sorted by latitude.
+  From `highway=speed_camera` nodes and `type=enforcement` relations.
 
 ## Search index (`.emsx`), version 1
 
