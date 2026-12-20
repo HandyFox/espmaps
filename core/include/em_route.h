@@ -46,7 +46,7 @@ typedef struct {
     int32_t lat, lon;  // 1e-7 degrees
     uint8_t kind;      // EM_CAM_*
     uint8_t limit_mph; // 0 if not tagged
-} em_camera_t;
+} em_road_camera_t;
 
 #define EM_MAX_STOPS 8
 
@@ -144,7 +144,7 @@ int em_router_speed_limit(em_router_t *r, uint32_t edge, bool reverse);
 // turn:lanes for driving an edge, e.g. "left|through|through;right" ("" if none).
 void em_router_lanes(em_router_t *r, uint32_t edge, bool reverse, char *out, int len);
 // All cameras (malloc'ed array, caller frees). Returns the count.
-int em_router_cameras(em_router_t *r, em_camera_t **out);
+int em_router_cameras(em_router_t *r, em_road_camera_t **out);
 void em_route_free(em_route_t *rt);
 
 // Travel time in deciseconds between two nodes (tests). UINT32_MAX if unreachable.

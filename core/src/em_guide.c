@@ -16,10 +16,10 @@ typedef struct {
     uint32_t first_pt;  // first shape point of the leg
 } leg_t;
 
-static const em_camera_t *g_cams;
+static const em_road_camera_t *g_cams;
 static int g_ncams;
 
-void em_guide_set_cameras(const em_camera_t *cams, int n) {
+void em_guide_set_cameras(const em_road_camera_t *cams, int n) {
     g_cams = cams;
     g_ncams = n;
 }

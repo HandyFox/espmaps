@@ -44,7 +44,13 @@ static lv_obj_t *search_panel, *search_ta, *chip_row, *results_list, *search_sta
 static lv_obj_t *kb;
 static lv_obj_t *place_panel, *place_title, *place_sub, *place_addr, *place_dist, *place_phone, *place_web, *place_coord,
     *place_error;
-static lv_obj_t *route_panel, *route_to, *route_time, *route_sub, *route_steps, *route_status, *route_start;
+static lv_obj_t *route_panel, *route_stops, *route_opts, *avoid_chip[3], *route_opts_note, *route_list, *route_steps,
+    *route_status, *route_start;
+static lv_obj_t *place_save_ic, *place_save_lbl, *place_home_btn, *place_work_btn;
+static lv_obj_t *nav_lanes, *nav_stack, *nav_cam, *nav_cam_icon, *nav_cam_lbl, *nav_toast, *nav_toast_lbl, *nav_limit,
+    *nav_limit_num;
+static lv_obj_t *trip_label;
+static bool adding_stop;
 static lv_obj_t *nav_banner, *nav_icon, *nav_dist, *nav_road, *nav_then, *nav_then_icon;
 static lv_obj_t *nav_bottom, *nav_eta, *nav_eta_sub, *nav_recenter, *nav_speed, *nav_speed_lbl;
 static lv_obj_t *arrive_card, *arrive_name;
@@ -269,6 +275,8 @@ static void set_mode(int m) {
     show(nav_banner, m == M_NAV);
     show(nav_bottom, m == M_NAV);
     show(nav_speed, m == M_NAV);
+    show(nav_stack, m == M_NAV);
+    if (m != M_NAV) show(nav_limit, false);
     show(arrive_card, false);
     show(settings_panel, false);
     if (m != M_SEARCH) show(kb, false);
@@ -442,6 +450,8 @@ static void fill_list_history(void);
 
 static void open_search(lv_event_t *e) {
     (void)e;
+    if (e) adding_stop = false;  // opened by the user from the map
+    lv_textarea_set_placeholder_text(search_ta, adding_stop ? "Add a stop" : "Search here");
     set_mode(M_SEARCH);
     lv_textarea_set_text(search_ta, "");
     A.nresults = 0;
@@ -450,9 +460,16 @@ static void open_search(lv_event_t *e) {
     lv_obj_add_state(search_ta, LV_STATE_FOCUSED);
 }
 
+static void request_route(void);
+
 static void close_search(lv_event_t *e) {
     (void)e;
     A.nresults = 0;
+    if (adding_stop) {
+        adding_stop = false;
+        set_mode(M_ROUTE);
+        return;
+    }
     set_mode(M_BROWSE);
 }
 
@@ -489,16 +506,49 @@ static void on_chip(lv_event_t *e) {
 
 void ui_open_place(const em_hit_t *h, int index);
 
+// A result was chosen: open it, or add it as a stop when adding one.
+static void choose_hit(const em_hit_t *h, int index) {
+    if (adding_stop) {
+        adding_stop = false;
+        if (A.nstops < MAX_TRIP_STOPS) A.stops[A.nstops++] = *h;
+        app_history_add(h);
+        A.nresults = 0;
+        request_route();
+        return;
+    }
+    ui_open_place(h, index);
+}
+
 static void on_result(lv_event_t *e) {
     intptr_t i = (intptr_t)lv_event_get_user_data(e);
-    if (i >= 1000) {
-        ui_open_place(&A.history[i - 1000], -1);
+    if (i >= 2000) {
+        if (i - 2000 < A.nsaved) choose_hit(&A.saved[i - 2000].h, -1);
+    } else if (i >= 1000) {
+        choose_hit(&A.history[i - 1000], -1);
     } else if (i >= 0 && i < A.nresults) {
-        ui_open_place(&A.results[i], (int)i);
+        choose_hit(&A.results[i], (int)i);
     }
 }
 
+static void on_unset_shortcut(lv_event_t *e) {
+    intptr_t tag = (intptr_t)lv_event_get_user_data(e);
+    lv_label_set_text(search_status, tag == SAVED_HOME ? "Search for your home address, open it, then tap Set as home"
+                                                       : "Search for your work address, open it, then tap Set as work");
+    lv_label_set_long_mode(search_status, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_width(search_status, PANEL_W - 40);
+    show(search_status, true);
+    lv_obj_move_foreground(search_status);
+}
+
+static lv_obj_t *result_row_ex(lv_obj_t *list, const em_hit_t *h, intptr_t idx, bool recent, const char *ic_override,
+                               uint32_t circle_color, const char *title);
+
 static lv_obj_t *result_row(lv_obj_t *list, const em_hit_t *h, intptr_t idx, bool recent) {
+    return result_row_ex(list, h, idx, recent, NULL, 0, NULL);
+}
+
+static lv_obj_t *result_row_ex(lv_obj_t *list, const em_hit_t *h, intptr_t idx, bool recent, const char *ic_override,
+                               uint32_t circle_color, const char *title) {
     lv_obj_t *row = lv_obj_create(list);
     lv_obj_add_style(row, &st_row, 0);
     lv_obj_set_style_border_width(row, 1, 0);
@@ -512,11 +562,13 @@ static lv_obj_t *result_row(lv_obj_t *list, const em_hit_t *h, intptr_t idx, boo
     lv_obj_set_size(circle, 36, 36);
     lv_obj_set_style_radius(circle, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_opa(circle, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(circle, lv_color_hex(recent ? (A.night ? 0x3C4043 : 0xE8EAED) : kind_color(h)), 0);
+    uint32_t cc = ic_override ? circle_color : recent ? (A.night ? 0x3C4043 : 0xE8EAED) : kind_color(h);
+    lv_obj_set_style_bg_color(circle, lv_color_hex(cc), 0);
     lv_obj_align(circle, LV_ALIGN_LEFT_MID, 0, 0);
-    lv_obj_t *ic = icon(circle, F.i20, recent ? ICON_HISTORY : kind_icon(h), recent ? C_TEXT2 : 0xFFFFFF);
+    lv_obj_t *ic = icon(circle, F.i20, ic_override ? ic_override : recent ? ICON_HISTORY : kind_icon(h),
+                        (recent && !ic_override) ? C_TEXT2 : 0xFFFFFF);
     lv_obj_center(ic);
-    lv_obj_t *t = label(row, F.m16, h->name, &st_text);
+    lv_obj_t *t = label(row, F.m16, title ? title : h->name, &st_text);
     lv_label_set_long_mode(t, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_size(t, PANEL_W - 140, lv_font_get_line_height(F.m16));  // one line, "..." when longer
     lv_obj_align(t, LV_ALIGN_TOP_LEFT, 50, 0);
@@ -546,12 +598,45 @@ static lv_obj_t *result_row(lv_obj_t *list, const em_hit_t *h, intptr_t idx, boo
     return row;
 }
 
+static void shortcut_row(int tag) {
+    const saved_t *sv = app_saved_tagged(tag);
+    const char *title = tag == SAVED_HOME ? "Home" : "Work";
+    const char *ic = tag == SAVED_HOME ? ICON_HOME : ICON_WORK;
+    if (sv) {
+        for (int i = 0; i < A.nsaved; i++)
+            if (&A.saved[i] == sv) result_row_ex(results_list, &sv->h, 2000 + i, true, ic, C_BLUE, title);
+        return;
+    }
+    em_hit_t blank = {0};
+    snprintf(blank.label, sizeof blank.label, "Set once and go there in one tap");
+    lv_obj_t *row = result_row_ex(results_list, &blank, -1, true, ic, 0x9AA0A6, title);
+    lv_obj_remove_event_cb(row, on_result);
+    lv_obj_add_event_cb(row, on_unset_shortcut, LV_EVENT_CLICKED, (void *)(intptr_t)tag);
+}
+
 static void fill_list_history(void) {
     lv_obj_clean(results_list);
     show(search_status, false);
+    if (!adding_stop) {
+        shortcut_row(SAVED_HOME);
+        shortcut_row(SAVED_WORK);
+    }
+    bool any_star = false;
+    for (int i = 0; i < A.nsaved; i++) {
+        if (A.saved[i].tag != SAVED_STAR) continue;
+        if (!any_star) {
+            lv_obj_t *sh = label(results_list, F.m16, "Saved", &st_text);
+            lv_obj_set_style_pad_all(sh, 16, 0);
+            lv_obj_set_style_pad_bottom(sh, 4, 0);
+            any_star = true;
+        }
+        result_row_ex(results_list, &A.saved[i].h, 2000 + i, true, ICON_STAR, 0xF9AB00, NULL);
+    }
     if (A.nhistory == 0) {
-        lv_obj_t *l = label(results_list, F.r16, "Search for a place or address", &st_text2);
-        lv_obj_set_style_pad_all(l, 16, 0);
+        if (!any_star) {
+            lv_obj_t *l = label(results_list, F.r16, "Search for a place or address", &st_text2);
+            lv_obj_set_style_pad_all(l, 16, 0);
+        }
         return;
     }
     lv_obj_t *hdr = label(results_list, F.m16, "Recent", &st_text);
@@ -596,6 +681,29 @@ void ui_search_results(const job_t *j) {
 
 // ------------------------------------------------------------------ place
 
+static void ui_place_saved_refresh(void) {
+    bool starred = app_saved_find(&A.place, SAVED_STAR) >= 0;
+    lv_label_set_text(place_save_ic, starred ? ICON_STAR : ICON_STAR_BORDER);
+    lv_label_set_text(place_save_lbl, starred ? "Saved" : "Save");
+    bool home = app_saved_find(&A.place, SAVED_HOME) >= 0, work = app_saved_find(&A.place, SAVED_WORK) >= 0;
+    lv_label_set_text(lv_obj_get_child(place_home_btn, 0), home ? ICON_HOME "  Your home" : ICON_HOME "  Set as home");
+    lv_label_set_text(lv_obj_get_child(place_work_btn, 0), work ? ICON_WORK "  Your work" : ICON_WORK "  Set as work");
+}
+
+static void on_save(lv_event_t *e) {
+    (void)e;
+    app_saved_set(&A.place, SAVED_STAR);
+    ui_place_saved_refresh();
+}
+
+static void on_set_tag(lv_event_t *e) {
+    int tag = (int)(intptr_t)lv_event_get_user_data(e);
+    int i = app_saved_find(&A.place, tag);
+    if (i >= 0) app_saved_remove(i);  // tap again to unset
+    else app_saved_set(&A.place, tag);
+    ui_place_saved_refresh();
+}
+
 void ui_open_place(const em_hit_t *h, int index) {
     A.place = *h;
     A.place_index = index;
@@ -624,6 +732,7 @@ void ui_open_place(const em_hit_t *h, int index) {
     snprintf(info, sizeof info, ICON_MY_LOCATION "  %.5f, %.5f", h->lat, h->lon);
     lv_label_set_text(place_coord, info);
     show(place_error, false);
+    ui_place_saved_refresh();
     // fly there, leaving room for the panel
     double z = h->kind == EM_K_PLACE || h->kind == EM_K_ADDRESS ? 16 : h->kind == EM_K_STREET ? 15
                : h->kind == EM_K_STATE ? 7 : h->kind == EM_K_COUNTY ? 10 : 13;
@@ -664,75 +773,146 @@ static void close_place(lv_event_t *e) {
     }
 }
 
+static void refresh_route_panel(void);
+
 static void request_route(void) {
-    double lat, lon;
-    float heading = -1;
-    route_from_map = false;
-    if (!app_position(&lat, &lon, &heading)) {
-        // no GPS yet: route from the middle of the map
-        lat = em_merc_lat(A.cam.y);
-        lon = em_merc_lon(A.cam.x);
-        route_from_map = true;
-    }
-    job_t j = {.type = JOB_ROUTE, .lat = lat, .lon = lon, .heading = A.fix.speed_mps > 2 ? heading : -1,
-               .lat2 = A.place.lat, .lon2 = A.place.lon};
-    app_submit(&j);
+    route_from_map = !A.fix.valid;
+    app_route_request(A.place.lat, A.place.lon, A.nstops == 0);
     set_mode(M_ROUTE);
-    lv_label_set_text(route_to, A.place.name);
-    lv_label_set_text(route_time, "");
-    lv_label_set_text(route_sub, "");
+    app_preview_set(NULL);
+    refresh_route_panel();
     lv_label_set_text(route_status, "Finding the best route...");
     show(route_status, true);
-    lv_obj_clean(route_steps);
     lv_obj_add_state(route_start, LV_STATE_DISABLED);
-    app_preview_set(NULL);
 }
 
 static void on_directions(lv_event_t *e) {
     (void)e;
     start_after_route = false;
+    A.nstops = 0;
     request_route();
 }
 
 static void on_start_now(lv_event_t *e) {
     (void)e;
     start_after_route = true;
+    A.nstops = 0;
     request_route();
 }
 
 // ------------------------------------------------------------------ route preview
 
-static const char *via_road(const em_guide_t *g) { return g->via; }
+static void on_add_stop(lv_event_t *e) {
+    (void)e;
+    if (A.nstops >= MAX_TRIP_STOPS) return;
+    adding_stop = true;
+    open_search(NULL);
+}
 
-void ui_route_ready(job_t *j) {
-    if (mode != M_ROUTE) {
-        if (j->guide) {
-            em_guide_free(j->guide);
-            free(j->guide);
+static void on_remove_stop(lv_event_t *e) {
+    int i = (int)(intptr_t)lv_event_get_user_data(e);
+    if (i < 0 || i >= A.nstops) return;
+    memmove(&A.stops[i], &A.stops[i + 1], sizeof(em_hit_t) * (A.nstops - i - 1));
+    A.nstops--;
+    request_route();
+}
+
+static void on_route_options(lv_event_t *e) {
+    (void)e;
+    show(route_opts, lv_obj_has_flag(route_opts, LV_OBJ_FLAG_HIDDEN));
+}
+
+static void on_avoid(lv_event_t *e) {
+    unsigned bit = (unsigned)(intptr_t)lv_event_get_user_data(e);
+    if (!A.router || em_router_version(A.router) < 2) return;
+    A.avoid ^= bit;
+    app_save_settings();
+    request_route();
+    show(route_opts, true);
+}
+
+static void on_pick_route(lv_event_t *e) {
+    int i = (int)(intptr_t)lv_event_get_user_data(e);
+    app_route_choose(i);
+    refresh_route_panel();
+}
+
+static void stop_row(lv_obj_t *parent, const char *ic, uint32_t color, const char *text, int remove_index) {
+    lv_obj_t *row = box(parent);
+    lv_obj_set_size(row, LV_PCT(100), 32);
+    lv_obj_t *i = icon(row, F.i20, ic, color);
+    lv_obj_align(i, LV_ALIGN_LEFT_MID, 0, 0);
+    lv_obj_t *l = label(row, F.r16, text, remove_index >= 0 || color != C_TEXT2 ? &st_text : &st_text2);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_width(l, PANEL_W - 64 - 30 - 40);
+    lv_obj_align(l, LV_ALIGN_LEFT_MID, 30, 0);
+    if (remove_index >= 0) {
+        lv_obj_t *b = lv_button_create(row);
+        plain(b);
+        lv_obj_set_size(b, 36, 32);
+        lv_obj_align(b, LV_ALIGN_RIGHT_MID, 0, 0);
+        lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_t *x = label(b, F.i20, ICON_CLOSE, &st_text2);
+        lv_obj_center(x);
+        lv_obj_add_event_cb(b, on_remove_stop, LV_EVENT_CLICKED, (void *)(intptr_t)remove_index);
+    }
+}
+
+static void refresh_route_panel(void) {
+    // stops: your location, added stops, destination
+    lv_obj_clean(route_stops);
+    stop_row(route_stops, ICON_TRIP_ORIGIN, C_BLUE, route_from_map ? "Middle of the map" : "Your location", -1);
+    for (int i = 0; i < A.nstops; i++) stop_row(route_stops, ICON_PLACE, C_TEXT2, A.stops[i].name, i);
+    stop_row(route_stops, ICON_PLACE, 0xEA4335, A.place.name, -1);
+    // avoid options
+    bool v2 = A.router && em_router_version(A.router) >= 2;
+    static const unsigned bits[3] = {EM_AVOID_TOLLS, EM_AVOID_HIGHWAYS, EM_AVOID_FERRIES};
+    for (int i = 0; i < 3; i++) {
+        bool on = v2 && (A.avoid & bits[i]);
+        lv_obj_set_style_border_color(avoid_chip[i], lv_color_hex(on ? C_BLUE : C_DIV), 0);
+        lv_obj_set_style_border_width(avoid_chip[i], on ? 2 : 1, 0);
+        lv_obj_set_style_bg_color(avoid_chip[i], lv_color_hex(on ? (A.night ? 0x394457 : 0xE8F0FE) : C_CHIP), 0);
+        if (v2) lv_obj_remove_state(avoid_chip[i], LV_STATE_DISABLED);
+        else lv_obj_add_state(avoid_chip[i], LV_STATE_DISABLED);
+    }
+    show(route_opts_note, !v2);
+    // route options
+    lv_obj_clean(route_list);
+    for (int i = 0; i < A.nroutes; i++) {
+        em_guide_t *g = A.routes[i];
+        bool sel = i == A.route_choice;
+        lv_obj_t *row = lv_obj_create(route_list);
+        lv_obj_add_style(row, &st_row, 0);
+        lv_obj_set_size(row, LV_PCT(100), LV_SIZE_CONTENT);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_border_side(row, LV_BORDER_SIDE_LEFT, 0);
+        lv_obj_set_style_border_width(row, sel && A.nroutes > 1 ? 4 : 0, 0);
+        lv_obj_set_style_border_color(row, lv_color_hex(C_BLUE), 0);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(row, on_pick_route, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        char t[48], d[32], sub[160];
+        em_format_duration(g->route.total_s, t, sizeof t);
+        em_format_distance(g->route.total_m, d, sizeof d);
+        lv_obj_t *tl = label(row, F.m24, t, NULL);
+        lv_obj_set_style_text_color(tl, lv_color_hex(sel ? C_GREEN : C_TEXT), 0);
+        lv_obj_set_pos(tl, 8, 0);
+        if (g->via[0]) snprintf(sub, sizeof sub, "%s \xc2\xb7 via %s", d, g->via);
+        else snprintf(sub, sizeof sub, "%s", d);
+        if (i == 0 && A.nroutes > 1) snprintf(sub + strlen(sub), sizeof sub - strlen(sub), "  \xc2\xb7  Fastest");
+        else if (i > 0) {
+            char extra[32];
+            em_format_duration(g->route.total_s - A.routes[0]->route.total_s, extra, sizeof extra);
+            snprintf(sub + strlen(sub), sizeof sub - strlen(sub), "  \xc2\xb7  %s slower", extra);
         }
-        return;
+        lv_obj_t *sl = label(row, F.r16, sub, &st_text2);
+        lv_label_set_long_mode(sl, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_size(sl, PANEL_W - 76, lv_font_get_line_height(F.r16));
+        lv_obj_set_pos(sl, 8, 32);
     }
-    if (!j->ok) {
-        lv_label_set_text(route_status, j->error[0] ? j->error : "No route found");
-        show(route_status, true);
-        return;
-    }
-    em_guide_t *g = j->guide;
-    j->guide = NULL;
-    app_preview_set(g);
-    char t[48], d[32], sub[160];
-    em_format_duration(g->route.total_s, t, sizeof t);
-    em_format_distance(g->route.total_m, d, sizeof d);
-    lv_label_set_text(route_time, t);
-    const char *via = via_road(g);
-    if (via[0]) snprintf(sub, sizeof sub, "(%s) via %s", d, via);
-    else snprintf(sub, sizeof sub, "(%s)", d);
-    lv_label_set_text(route_sub, sub);
-    if (route_from_map) lv_label_set_text(route_status, "No GPS fix: route starts from the middle of the map");
-    show(route_status, route_from_map);
-    lv_obj_remove_state(route_start, LV_STATE_DISABLED);
-    // steps
+    // steps of the chosen route
     lv_obj_clean(route_steps);
+    em_guide_t *g = A.preview;
+    if (!g) return;
     for (int i = 0; i < g->nm; i++) {
         lv_obj_t *row = lv_obj_create(route_steps);
         lv_obj_add_style(row, &st_row, 0);
@@ -741,7 +921,12 @@ void ui_route_ready(job_t *j) {
         lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_t *ic = icon(row, F.i24, em_maneuver_icon(g->m[i].type), C_TEXT2);
         lv_obj_align(ic, LV_ALIGN_LEFT_MID, 0, 0);
-        lv_obj_t *tx = label(row, F.r16, g->m[i].text, &st_text);
+        char text[160];
+        if (g->m[i].type == EM_M_WAYPOINT && g->m[i].stop >= 1 && g->m[i].stop <= A.nstops)
+            snprintf(text, sizeof text, "Arrive at %s", A.stops[g->m[i].stop - 1].name);
+        else
+            snprintf(text, sizeof text, "%s", g->m[i].text);
+        lv_obj_t *tx = label(row, F.r16, text, &st_text);
         lv_label_set_long_mode(tx, LV_LABEL_LONG_MODE_WRAP);
         lv_obj_set_width(tx, PANEL_W - 150);
         lv_obj_align(tx, LV_ALIGN_LEFT_MID, 40, 0);
@@ -752,14 +937,37 @@ void ui_route_ready(job_t *j) {
             lv_obj_align(dl, LV_ALIGN_RIGHT_MID, 0, 0);
         }
     }
-    // show the whole route
+}
+
+void ui_route_ready(job_t *j) {
+    if (mode != M_ROUTE) return;  // the caller frees the routes
+    if (!j->ok) {
+        lv_label_set_text(route_status, j->error[0] ? j->error : "No route found");
+        show(route_status, true);
+        return;
+    }
+    em_guide_t *gs[MAX_ROUTES] = {j->guide};
+    int n = 1;
+    for (int i = 0; i < j->nalts && n < MAX_ROUTES; i++) gs[n++] = j->alts[i];
+    j->guide = NULL;
+    j->nalts = 0;
+    app_routes_set(gs, n);
+    lv_label_set_text(route_status, "No GPS fix: the route starts from the middle of the map");
+    show(route_status, route_from_map);
+    lv_obj_remove_state(route_start, LV_STATE_DISABLED);
+    refresh_route_panel();
+    if (j->want_alts && !start_after_route) app_request_alternatives(j);
+    // show every route option
     double la0 = 90, la1 = -90, lo0 = 180, lo1 = -180;
-    for (uint32_t k = 0; k < g->route.n_pts; k++) {
-        double la = g->route.lat[k] * 1e-7, lo = g->route.lon[k] * 1e-7;
-        la0 = fmin(la0, la);
-        la1 = fmax(la1, la);
-        lo0 = fmin(lo0, lo);
-        lo1 = fmax(lo1, lo);
+    for (int r = 0; r < A.nroutes; r++) {
+        em_guide_t *g = A.routes[r];
+        for (uint32_t k = 0; k < g->route.n_pts; k++) {
+            double la = g->route.lat[k] * 1e-7, lo = g->route.lon[k] * 1e-7;
+            la0 = fmin(la0, la);
+            la1 = fmax(la1, la);
+            lo0 = fmin(lo0, lo);
+            lo1 = fmax(lo1, lo);
+        }
     }
     app_camera_fit(la0, lo0, la1, lo1, PANEL_W + PAD * 2);
     if (start_after_route) {
@@ -769,9 +977,22 @@ void ui_route_ready(job_t *j) {
     }
 }
 
+void ui_alternatives_ready(job_t *j) {
+    if (mode != M_ROUTE || A.nroutes != 1 || !j->ok || j->nalts == 0) return;
+    em_guide_t *gs[MAX_ROUTES] = {A.routes[0]};
+    int n = 1;
+    for (int i = 0; i < j->nalts && n < MAX_ROUTES; i++) gs[n++] = j->alts[i];
+    A.routes[0] = NULL;  // keep the best route: it moves into the new list
+    A.nroutes = 0;
+    app_routes_set(gs, n);
+    j->nalts = 0;
+    refresh_route_panel();
+}
+
 static void close_route(lv_event_t *e) {
     (void)e;
     app_preview_set(NULL);
+    A.nstops = 0;
     set_mode(M_PLACE);
 }
 
@@ -806,6 +1027,37 @@ void ui_nav_arrived(void) {
 
 static void on_arrive_done(lv_event_t *e) { on_exit_nav(e); }
 
+// Lane arrows under the instruction (NULL hides them); the banner grows to fit.
+static void nav_set_lanes(const em_maneuver_t *m) {
+    static int shown = -1;
+    static const em_maneuver_t *last;
+    int want = m ? 1 : 0;
+    if (want == shown && m == last) return;
+    shown = want;
+    last = m;
+    lv_obj_clean(nav_lanes);
+    show(nav_lanes, want);
+    lv_obj_set_height(nav_banner, want ? 170 : 118);
+    lv_obj_set_y(nav_stack, PAD + (want ? 170 : 118) + 6);
+    if (!m) return;
+    for (int i = 0; i < m->n_lanes; i++) {
+        const em_lane_t *ln = &m->lanes[i];
+        uint16_t d = ln->use ? ln->use : ln->dirs;
+        const char *ic = ICON_STRAIGHT;
+        if (d & EM_LANE_LEFT) ic = ICON_TURN_LEFT;
+        else if (d & EM_LANE_SLIGHT_LEFT) ic = ICON_TURN_SLIGHT_LEFT;
+        else if (d & EM_LANE_SHARP_LEFT) ic = ICON_TURN_SHARP_LEFT;
+        else if (d & EM_LANE_UTURN) ic = ICON_U_TURN_LEFT;
+        else if (d & EM_LANE_THROUGH) ic = ICON_STRAIGHT;
+        else if (d & EM_LANE_RIGHT) ic = ICON_TURN_RIGHT;
+        else if (d & EM_LANE_SLIGHT_RIGHT) ic = ICON_TURN_SLIGHT_RIGHT;
+        else if (d & EM_LANE_SHARP_RIGHT) ic = ICON_TURN_SHARP_RIGHT;
+        else if (d & EM_LANE_MERGE) ic = ICON_MERGE;
+        lv_obj_t *l = icon(nav_lanes, F.i32, ic, 0xFFFFFF);
+        lv_obj_set_style_text_opa(l, ln->use ? LV_OPA_COVER : LV_OPA_40, 0);
+    }
+}
+
 static void update_nav(void) {
     if (mode != M_NAV || !A.nav.guide) return;
     em_guide_t *g = A.nav.guide;
@@ -826,9 +1078,24 @@ static void update_nav(void) {
         lv_label_set_text(nav_icon, em_maneuver_icon(m->type));
         em_format_distance(st->to_next_m, d, sizeof d);
         lv_label_set_text(nav_dist, d);
+        int si = A.nav.stops_base + m->stop - 1;
         if (m->type == EM_M_ARRIVE) lv_label_set_text(nav_road, A.nav.dest.name);
+        else if (m->type == EM_M_WAYPOINT && si >= 0 && si < A.nav.nstops) lv_label_set_text(nav_road, A.nav.stops[si].name);
         else if (m->road[0]) lv_label_set_text(nav_road, m->road);
         else lv_label_set_text(nav_road, m->text);
+        // lane arrows for the next maneuver, once it's within a mile
+        bool lanes = m->n_lanes > 0 && st->to_next_m < 1600;
+        nav_set_lanes(lanes ? m : NULL);
+        // camera ahead
+        if (st->cam_kind) {
+            char cd[24], ct[64];
+            em_format_distance(st->cam_dist_m, cd, sizeof cd);
+            if (st->cam_kind == EM_CAM_RED_LIGHT) snprintf(ct, sizeof ct, "Red-light camera \xc2\xb7 %s", cd);
+            else if (st->cam_limit_mph) snprintf(ct, sizeof ct, "Speed camera (%d) \xc2\xb7 %s", st->cam_limit_mph, cd);
+            else snprintf(ct, sizeof ct, "Speed camera \xc2\xb7 %s", cd);
+            lv_label_set_text(nav_cam_lbl, ct);
+        }
+        show(nav_cam, st->cam_kind != 0);
         // "Then": the following maneuver comes soon after
         bool then = st->next + 1 < g->nm && g->m[st->next + 1].at_m - m->at_m < 300 && m->type != EM_M_ARRIVE;
         show(nav_then, then);
@@ -837,12 +1104,31 @@ static void update_nav(void) {
         em_format_duration(st->remaining_s, t, sizeof t);
         em_format_distance(st->remaining_m, dd, sizeof dd);
         lv_label_set_text(nav_eta, t);
-        snprintf(sub, sizeof sub, "%s", dd);
+        int left = app_stops_remaining();
+        if (left > 0) snprintf(sub, sizeof sub, "%s \xc2\xb7 %d stop%s", dd, left, left == 1 ? "" : "s");
+        else snprintf(sub, sizeof sub, "%s", dd);
         lv_label_set_text(nav_eta_sub, sub);
     }
+    // "Arrived at <stop>" for a few seconds
+    bool toast = app_now_s() < A.nav.stop_msg_until;
+    if (toast) lv_label_set_text(nav_toast_lbl, A.nav.stop_msg);
+    show(nav_toast, toast);
+    // speed, speed limit, speeding
+    int mph = A.fix.valid ? (int)lroundf(A.fix.speed_mps * 2.23694f) : 0;
+    int limit = A.nav.have_state ? A.nav.st.limit_mph : 0;
     char sp[16];
-    snprintf(sp, sizeof sp, "%d", A.fix.valid ? (int)lroundf(A.fix.speed_mps * 2.23694f) : 0);
+    snprintf(sp, sizeof sp, "%d", mph);
     lv_label_set_text(nav_speed_lbl, sp);
+    bool speeding = limit > 0 && mph > limit + 2;
+    lv_obj_set_style_text_color(nav_speed_lbl, lv_color_hex(speeding ? 0xD93025 : C_TEXT), 0);
+    lv_obj_set_style_border_color(nav_speed, lv_color_hex(0xD93025), 0);
+    lv_obj_set_style_border_width(nav_speed, speeding ? 3 : 0, 0);
+    show(nav_limit, limit > 0);
+    if (limit > 0) {
+        char ls[8];
+        snprintf(ls, sizeof ls, "%d", limit);
+        lv_label_set_text(nav_limit_num, ls);
+    }
 }
 
 // ------------------------------------------------------------------ settings
@@ -856,6 +1142,11 @@ static void on_search_scope(lv_event_t *e) {
     (void)e;
     A.search_all = !A.search_all;
     app_save_settings();
+}
+
+static void on_trip_reset(lv_event_t *e) {
+    (void)e;
+    app_trip_reset();
 }
 
 static void on_clear_history(lv_event_t *e) {
@@ -1043,6 +1334,24 @@ static void build_place(void) {
     lv_obj_set_style_pad_column(btns, 10, 0);
     pill_button(btns, ICON_DIRECTIONS, "Directions", true, on_directions);
     pill_button(btns, ICON_NAVIGATION, "Start", false, on_start_now);
+    lv_obj_t *sv = pill_button(btns, ICON_STAR_BORDER, "Save", false, on_save);
+    place_save_ic = lv_obj_get_child(sv, 0);
+    place_save_lbl = lv_obj_get_child(sv, 1);
+    lv_obj_t *tags = box(col);
+    lv_obj_set_size(tags, LV_PCT(100), 40);
+    lv_obj_set_flex_flow(tags, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(tags, 8, 0);
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *c = lv_button_create(tags);
+        lv_obj_add_style(c, &st_chip, 0);
+        lv_obj_set_height(c, 36);
+        lv_obj_set_style_pad_ver(c, 0, 0);
+        lv_obj_t *l = label(c, F.r16, "", &st_text);
+        lv_obj_center(l);
+        lv_obj_add_event_cb(c, on_set_tag, LV_EVENT_CLICKED, (void *)(intptr_t)(i == 0 ? SAVED_HOME : SAVED_WORK));
+        if (i == 0) place_home_btn = c;
+        else place_work_btn = c;
+    }
     divider(col);
     place_addr = label(col, F.r16, "", &st_text);
     lv_label_set_long_mode(place_addr, LV_LABEL_LONG_MODE_WRAP);
@@ -1058,34 +1367,90 @@ static void build_place(void) {
 
 static void build_route(void) {
     route_panel = side_panel();
-    header(route_panel, close_route, ICON_ARROW_BACK);
-    lv_obj_t *from = label(route_panel, F.r16, ICON_TRIP_ORIGIN "  Your location", &st_text2);
-    lv_obj_set_pos(from, 64, 14);
-    route_to = label(route_panel, F.m18, "", &st_text);
-    lv_label_set_long_mode(route_to, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_width(route_to, PANEL_W - 90);
-    lv_obj_set_pos(route_to, 64, 42);
-    lv_obj_t *d = divider(route_panel);
-    lv_obj_set_pos(d, 0, 76);
-    lv_obj_t *dc = icon(route_panel, F.i24, ICON_DIRECTIONS_CAR, C_BLUE);
-    lv_obj_set_pos(dc, 20, 92);
-    route_time = label(route_panel, F.m24, "", NULL);
-    lv_obj_set_pos(route_time, 56, 88);
-    route_sub = label(route_panel, F.r16, "", &st_text2);
-    lv_label_set_long_mode(route_sub, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_width(route_sub, PANEL_W - 76);
-    lv_obj_set_pos(route_sub, 56, 120);
+    lv_obj_set_flex_flow(route_panel, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(route_panel, 0, 0);
+    // top: back button + stops list
+    lv_obj_t *top = box(route_panel);
+    lv_obj_set_size(top, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_top(top, 8, 0);
+    lv_obj_set_style_pad_bottom(top, 4, 0);
+    lv_obj_t *b = lv_button_create(top);
+    plain(b);
+    lv_obj_set_size(b, 48, 48);
+    lv_obj_set_pos(b, 6, 0);
+    lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t *bi = label(b, F.i24, ICON_ARROW_BACK, &st_text2);
+    lv_obj_center(bi);
+    lv_obj_add_event_cb(b, close_route, LV_EVENT_CLICKED, NULL);
+    route_stops = box(top);
+    lv_obj_set_size(route_stops, PANEL_W - 76, LV_SIZE_CONTENT);
+    lv_obj_set_pos(route_stops, 64, 4);
+    lv_obj_set_flex_flow(route_stops, LV_FLEX_FLOW_COLUMN);
+    // actions: add stop, options
+    lv_obj_t *acts = box(route_panel);
+    lv_obj_set_size(acts, LV_PCT(100), 46);
+    lv_obj_set_flex_flow(acts, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(acts, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_left(acts, 64, 0);
+    lv_obj_set_style_pad_column(acts, 8, 0);
+    static const struct {
+        const char *ic, *text;
+        lv_event_cb_t cb;
+    } a[] = {{ICON_ADD_LOCATION_ALT, "Add stop", on_add_stop}, {ICON_TUNE, "Options", on_route_options}};
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *c = lv_button_create(acts);
+        lv_obj_add_style(c, &st_chip, 0);
+        lv_obj_set_height(c, 36);
+        lv_obj_set_flex_flow(c, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(c, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(c, 6, 0);
+        lv_obj_set_style_pad_ver(c, 0, 0);
+        label(c, F.i20, a[i].ic, &st_text2);
+        label(c, F.m16, a[i].text, &st_text);
+        lv_obj_add_event_cb(c, a[i].cb, LV_EVENT_CLICKED, NULL);
+    }
+    // avoid options (hidden until "Options")
+    route_opts = box(route_panel);
+    lv_obj_set_size(route_opts, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(route_opts, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_style_pad_left(route_opts, 64, 0);
+    lv_obj_set_style_pad_right(route_opts, 12, 0);
+    lv_obj_set_style_pad_column(route_opts, 8, 0);
+    lv_obj_set_style_pad_row(route_opts, 6, 0);
+    lv_obj_set_style_pad_bottom(route_opts, 6, 0);
+    static const char *names[3] = {"Avoid tolls", "Avoid highways", "Avoid ferries"};
+    static const unsigned bits[3] = {EM_AVOID_TOLLS, EM_AVOID_HIGHWAYS, EM_AVOID_FERRIES};
+    for (int i = 0; i < 3; i++) {
+        lv_obj_t *c = lv_button_create(route_opts);
+        lv_obj_add_style(c, &st_chip, 0);
+        lv_obj_set_height(c, 36);
+        lv_obj_set_style_pad_ver(c, 0, 0);
+        lv_obj_t *l = label(c, F.m16, names[i], &st_text);
+        lv_obj_center(l);
+        lv_obj_add_event_cb(c, on_avoid, LV_EVENT_CLICKED, (void *)(intptr_t)bits[i]);
+        avoid_chip[i] = c;
+    }
+    route_opts_note = label(route_opts, F.r14, "These need the newer map data on the SD card.", &st_text2);
+    show(route_opts, false);
+    divider(route_panel);
+    // route options, status, start
+    route_list = box(route_panel);
+    lv_obj_set_size(route_list, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(route_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_left(route_list, 48, 0);
+    lv_obj_set_style_pad_top(route_list, 4, 0);
     route_status = label(route_panel, F.r16, "", &st_text2);
     lv_label_set_long_mode(route_status, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_set_width(route_status, PANEL_W - 76);
-    lv_obj_set_pos(route_status, 56, 146);
-    route_start = pill_button(route_panel, ICON_NAVIGATION, "Start", true, on_start);
-    lv_obj_set_pos(route_start, 56, 176);
-    lv_obj_t *d2 = divider(route_panel);
-    lv_obj_set_pos(d2, 0, 232);
+    lv_obj_set_style_pad_left(route_status, 56, 0);
+    lv_obj_t *sr = box(route_panel);
+    lv_obj_set_size(sr, LV_PCT(100), 58);
+    route_start = pill_button(sr, ICON_NAVIGATION, "Start", true, on_start);
+    lv_obj_set_pos(route_start, 56, 6);
+    divider(route_panel);
     route_steps = box(route_panel);
-    lv_obj_set_pos(route_steps, 0, 233);
-    lv_obj_set_size(route_steps, PANEL_W, A.cfg.height - PAD * 2 - 233);
+    lv_obj_set_width(route_steps, PANEL_W);
+    lv_obj_set_flex_grow(route_steps, 1);
     lv_obj_add_flag(route_steps, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(route_steps, LV_DIR_VER);
     lv_obj_set_flex_flow(route_steps, LV_FLEX_FLOW_COLUMN);
@@ -1111,19 +1476,52 @@ static void build_nav(lv_obj_t *scr) {
     lv_label_set_long_mode(nav_road, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_width(nav_road, PANEL_W - 70);
     lv_obj_set_pos(nav_road, 92, 70);
-    nav_then = lv_obj_create(scr);
+    nav_lanes = box(nav_banner);
+    lv_obj_set_size(nav_lanes, PANEL_W, 44);
+    lv_obj_set_pos(nav_lanes, 92, 116);
+    lv_obj_set_flex_flow(nav_lanes, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(nav_lanes, 10, 0);
+    show(nav_lanes, false);
+    // stack under the banner: "Then", camera warning, stop arrival
+    nav_stack = box(scr);
+    lv_obj_set_size(nav_stack, PANEL_W + 40, LV_SIZE_CONTENT);
+    lv_obj_set_pos(nav_stack, PAD, PAD + 118 + 6);
+    lv_obj_set_flex_flow(nav_stack, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(nav_stack, 6, 0);
+    lv_obj_remove_flag(nav_stack, LV_OBJ_FLAG_CLICKABLE);
+    nav_then = lv_obj_create(nav_stack);
     plain(nav_then);
     lv_obj_set_style_bg_opa(nav_then, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(nav_then, lv_color_hex(C_NAV2), 0);
     lv_obj_set_style_radius(nav_then, 12, 0);
     lv_obj_set_size(nav_then, 140, 44);
-    lv_obj_set_pos(nav_then, PAD, PAD + 118 + 6);
     lv_obj_t *tl = label(nav_then, F.m18, "Then", NULL);
     lv_obj_set_style_text_color(tl, lv_color_hex(0xFFFFFF), 0);
     lv_obj_align(tl, LV_ALIGN_LEFT_MID, 16, 0);
     nav_then_icon = icon(nav_then, F.i32, ICON_TURN_LEFT, 0xFFFFFF);
     lv_obj_align(nav_then_icon, LV_ALIGN_LEFT_MID, 78, 0);
     show(nav_then, false);
+    for (int k = 0; k < 2; k++) {
+        lv_obj_t *c = lv_obj_create(nav_stack);
+        card(c);
+        lv_obj_set_style_radius(c, 12, 0);
+        lv_obj_set_size(c, LV_SIZE_CONTENT, 44);
+        lv_obj_set_style_pad_hor(c, 14, 0);
+        lv_obj_set_flex_flow(c, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(c, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(c, 10, 0);
+        lv_obj_t *ic = icon(c, F.i24, k == 0 ? ICON_PHOTO_CAMERA : ICON_FLAG, k == 0 ? 0xE37400 : 0x188038);
+        lv_obj_t *l = label(c, F.m18, "", &st_text);
+        show(c, false);
+        if (k == 0) {
+            nav_cam = c;
+            nav_cam_icon = ic;
+            nav_cam_lbl = l;
+        } else {
+            nav_toast = c;
+            nav_toast_lbl = l;
+        }
+    }
 
     nav_bottom = lv_obj_create(scr);
     card(nav_bottom);
@@ -1156,6 +1554,28 @@ static void build_nav(lv_obj_t *scr) {
     lv_obj_align(nav_speed_lbl, LV_ALIGN_CENTER, 0, -6);
     lv_obj_t *mph = label(nav_speed, F.r14, "mph", &st_text2);
     lv_obj_align(mph, LV_ALIGN_CENTER, 0, 16);
+    // US speed limit sign
+    nav_limit = lv_obj_create(scr);
+    plain(nav_limit);
+    lv_obj_set_style_bg_opa(nav_limit, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(nav_limit, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_border_color(nav_limit, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_border_width(nav_limit, 2, 0);
+    lv_obj_set_style_radius(nav_limit, 8, 0);
+    lv_obj_set_style_shadow_width(nav_limit, 10, 0);
+    lv_obj_set_style_shadow_opa(nav_limit, LV_OPA_30, 0);
+    lv_obj_set_size(nav_limit, 58, 74);
+    lv_obj_set_pos(nav_limit, PANEL_W + 40 + PAD * 2 + 64 + 8, A.cfg.height - 74 - PAD - 9);
+    lv_obj_t *sl = label(nav_limit, F.m16, "SPEED\nLIMIT", NULL);
+    lv_obj_set_style_text_font(sl, F.r14, 0);
+    lv_obj_set_style_text_color(sl, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_text_align(sl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_line_space(sl, -3, 0);
+    lv_obj_align(sl, LV_ALIGN_TOP_MID, 0, 3);
+    nav_limit_num = label(nav_limit, F.b28, "", NULL);
+    lv_obj_set_style_text_color(nav_limit_num, lv_color_hex(0x000000), 0);
+    lv_obj_align(nav_limit_num, LV_ALIGN_BOTTOM_MID, 0, -1);
+    show(nav_limit, false);
 
     arrive_card = lv_obj_create(scr);
     card(arrive_card);
@@ -1177,7 +1597,9 @@ static void build_nav(lv_obj_t *scr) {
 static void build_settings(lv_obj_t *scr) {
     settings_panel = lv_obj_create(scr);
     card(settings_panel);
-    lv_obj_set_size(settings_panel, 340, 360);
+    lv_obj_set_size(settings_panel, 340, A.cfg.height - PAD * 2 - 12);
+    lv_obj_add_flag(settings_panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(settings_panel, LV_DIR_VER);
     lv_obj_align(settings_panel, LV_ALIGN_TOP_RIGHT, -PAD - 60, PAD + 6);
     lv_obj_set_flex_flow(settings_panel, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_all(settings_panel, 18, 0);
@@ -1207,6 +1629,13 @@ static void build_settings(lv_obj_t *scr) {
     lv_obj_set_height(ch, 40);
     label(ch, F.m16, "Clear recent searches", &st_text);
     lv_obj_add_event_cb(ch, on_clear_history, LV_EVENT_CLICKED, NULL);
+    label(settings_panel, F.m18, "Trip", &st_text);
+    trip_label = label(settings_panel, F.r16, "", &st_text);
+    lv_obj_t *tr = lv_button_create(settings_panel);
+    lv_obj_add_style(tr, &st_chip, 0);
+    lv_obj_set_height(tr, 40);
+    label(tr, F.m16, "Reset trip", &st_text);
+    lv_obj_add_event_cb(tr, on_trip_reset, LV_EVENT_CLICKED, NULL);
     settings_info = label(settings_panel, F.r14, "", &st_text2);
     lv_label_set_long_mode(settings_info, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_set_width(settings_info, LV_PCT(100));
@@ -1291,7 +1720,7 @@ void ui_create(void) {
 void ui_apply_theme(void) {
     set_colors(A.night);
     apply_style_colors();
-    if (route_time) lv_obj_set_style_text_color(route_time, lv_color_hex(C_GREEN), 0);
+    if (route_list && mode == M_ROUTE) refresh_route_panel();
     if (nav_eta) lv_obj_set_style_text_color(nav_eta, lv_color_hex(C_GREEN), 0);
     if (kb) {
         lv_obj_set_style_bg_color(kb, lv_color_hex(A.night ? 0x202124 : 0xE8EAED), 0);
@@ -1348,6 +1777,16 @@ void ui_tick(void) {
             lv_obj_set_style_border_width(theme_chip[i], on ? 2 : 1, 0);
         }
         lv_label_set_text(scope_label, A.search_all ? "Search: all states" : "Search: near me");
+        char trip[200], dist[24], odo[24], dur[24];
+        em_format_distance((float)A.trip.dist_m, dist, sizeof dist);
+        if (A.trip.dist_m < 10) snprintf(dist, sizeof dist, "0 mi");
+        snprintf(odo, sizeof odo, "%.0f mi", A.trip.odo_m / 1609.344);
+        if (A.trip.drive_s >= 60) em_format_duration((float)A.trip.drive_s, dur, sizeof dur);
+        else snprintf(dur, sizeof dur, "0 min");
+        double avg = A.trip.drive_s > 0 ? A.trip.dist_m / A.trip.drive_s * 2.23694 : 0;
+        snprintf(trip, sizeof trip, "%s \xc2\xb7 %s driving\nAverage %.0f mph \xc2\xb7 Top %.0f mph\nOdometer %s", dist, dur, avg,
+                 A.trip.max_mps * 2.23694, odo);
+        lv_label_set_text(trip_label, trip);
     }
     update_nav();
 }
@@ -1372,7 +1811,31 @@ void app_debug_command(const char *cmd) {
         open_search(NULL);
     } else if (sscanf(cmd, "pick %lf", &x) == 1) {
         int i = (int)x;
-        if (i >= 0 && i < A.nresults) ui_open_place(&A.results[i], i);
+        if (i >= 0 && i < A.nresults) choose_hit(&A.results[i], i);
+    } else if (strcmp(cmd, "addstop") == 0) {
+        on_add_stop(NULL);
+    } else if (sscanf(cmd, "removestop %lf", &x) == 1) {
+        if ((int)x >= 0 && (int)x < A.nstops) {
+            memmove(&A.stops[(int)x], &A.stops[(int)x + 1], sizeof(em_hit_t) * (A.nstops - (int)x - 1));
+            A.nstops--;
+            request_route();
+        }
+    } else if (sscanf(cmd, "avoid %lf", &x) == 1) {
+        A.avoid = (unsigned)x & 7u;
+        app_save_settings();
+        if (mode == M_ROUTE) request_route();
+    } else if (strcmp(cmd, "options") == 0) {
+        on_route_options(NULL);
+    } else if (sscanf(cmd, "route %lf", &x) == 1) {
+        app_route_choose((int)x);
+        refresh_route_panel();
+    } else if (strcmp(cmd, "save") == 0) {
+        on_save(NULL);
+    } else if (strcmp(cmd, "sethome") == 0 || strcmp(cmd, "setwork") == 0) {
+        app_saved_set(&A.place, cmd[3] == 'h' ? SAVED_HOME : SAVED_WORK);
+        ui_place_saved_refresh();
+    } else if (strcmp(cmd, "trip reset") == 0) {
+        app_trip_reset();
     } else if (strcmp(cmd, "directions") == 0) {
         on_directions(NULL);
     } else if (strcmp(cmd, "start") == 0) {

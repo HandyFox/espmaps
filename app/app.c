@@ -107,6 +107,10 @@ static void load_data(void) {
         for (int i = 0; i < n; i++) free(files[i]);
         free(files);
     }
+    if (A.router) {
+        A.nroad_cams = em_router_cameras(A.router, &A.road_cams);
+        em_guide_set_cameras(A.road_cams, A.nroad_cams);
+    }
     app_path(dir, sizeof dir, "user");
     mkdir(dir, 0777);
 }
@@ -118,8 +122,8 @@ void app_save_settings(void) {
     app_path(p, sizeof p, "user/settings.txt");
     FILE *f = fopen(p, "w");
     if (!f) return;
-    fprintf(f, "theme=%d\nlat=%.6f\nlon=%.6f\nzoom=%.2f\nsearch_all=%d\n", A.theme, em_merc_lat(A.cam.y),
-            em_merc_lon(A.cam.x), A.cam.zoom, A.search_all);
+    fprintf(f, "theme=%d\nlat=%.6f\nlon=%.6f\nzoom=%.2f\nsearch_all=%d\navoid=%u\n", A.theme, em_merc_lat(A.cam.y),
+            em_merc_lon(A.cam.x), A.cam.zoom, A.search_all, A.avoid);
     fclose(f);
 }
 
@@ -135,7 +139,9 @@ static void load_settings(void) {
             if (sscanf(line, "lon=%lf", &lon) == 1) continue;
             if (sscanf(line, "zoom=%lf", &zoom) == 1) continue;
             int sa;
+            unsigned av;
             if (sscanf(line, "search_all=%d", &sa) == 1) A.search_all = sa;
+            if (sscanf(line, "avoid=%u", &av) == 1) A.avoid = av & 7u;
         }
         fclose(f);
     }
@@ -146,10 +152,52 @@ static void load_settings(void) {
     A.cam.anchor_y = 0.5f;
 }
 
+static void print_hit(FILE *f, const em_hit_t *h) {
+    fprintf(f, "%s\t%s\t%s\t%d\t%.7f\t%.7f\t%s\t%s\n", h->name, h->label, h->category, h->kind, h->lat, h->lon, h->phone,
+            h->website);
+}
+
+// name, label, category, kind, lat, lon[, phone, website]
+static bool parse_hit(char **fields, int nf, em_hit_t *h) {
+    if (nf < 6) return false;
+    memset(h, 0, sizeof *h);
+    snprintf(h->name, sizeof h->name, "%s", fields[0]);
+    snprintf(h->label, sizeof h->label, "%s", fields[1]);
+    snprintf(h->category, sizeof h->category, "%s", fields[2]);
+    h->kind = (uint8_t)atoi(fields[3]);
+    h->lat = atof(fields[4]);
+    h->lon = atof(fields[5]);
+    if (nf > 6) snprintf(h->phone, sizeof h->phone, "%s", fields[6]);
+    if (nf > 7) snprintf(h->website, sizeof h->website, "%s", fields[7]);
+    h->pack = -1;
+    return true;
+}
+
+static int split_tabs(char *line, char **fields, int max) {
+    int nf = 0;
+    char *s = line, *t;
+    while (nf < max && (t = strsep(&s, "\t\n"))) fields[nf++] = t;
+    if (nf && !fields[nf - 1][0]) nf--;  // trailing newline
+    return nf;
+}
+
+static bool same_place(const em_hit_t *a, const em_hit_t *b) {
+    return strcmp(a->name, b->name) == 0 && fabs(a->lat - b->lat) < 1e-4 && fabs(a->lon - b->lon) < 1e-4;
+}
+
+static void save_history(void) {
+    char p[300];
+    app_path(p, sizeof p, "user/history.tsv");
+    FILE *f = fopen(p, "w");
+    if (!f) return;
+    for (int i = 0; i < A.nhistory; i++) print_hit(f, &A.history[i]);
+    fclose(f);
+}
+
 void app_history_add(const em_hit_t *h) {
     // most recent first, no duplicates
     for (int i = 0; i < A.nhistory; i++) {
-        if (strcmp(A.history[i].name, h->name) == 0 && fabs(A.history[i].lat - h->lat) < 1e-4) {
+        if (same_place(&A.history[i], h)) {
             memmove(&A.history[i], &A.history[i + 1], sizeof(em_hit_t) * (A.nhistory - i - 1));
             A.nhistory--;
             break;
@@ -159,14 +207,7 @@ void app_history_add(const em_hit_t *h) {
     memmove(&A.history[1], &A.history[0], sizeof(em_hit_t) * A.nhistory);
     A.history[0] = *h;
     A.nhistory++;
-    char p[300];
-    app_path(p, sizeof p, "user/history.tsv");
-    FILE *f = fopen(p, "w");
-    if (!f) return;
-    for (int i = 0; i < A.nhistory; i++)
-        fprintf(f, "%s\t%s\t%s\t%d\t%.7f\t%.7f\n", A.history[i].name, A.history[i].label, A.history[i].category,
-                A.history[i].kind, A.history[i].lat, A.history[i].lon);
-    fclose(f);
+    save_history();
 }
 
 void app_history_clear(void) {
@@ -177,27 +218,144 @@ void app_history_clear(void) {
 }
 
 static void load_history(void) {
-    char p[300], line[512];
+    char p[300], line[768];
     app_path(p, sizeof p, "user/history.tsv");
     FILE *f = fopen(p, "r");
     if (!f) return;
     while (A.nhistory < MAX_HISTORY && fgets(line, sizeof line, f)) {
-        em_hit_t h = {0};
-        char *s = line, *t;
-        char *fields[6];
-        int nf = 0;
-        while (nf < 6 && (t = strsep(&s, "\t\n"))) fields[nf++] = t;
-        if (nf < 6) continue;
-        snprintf(h.name, sizeof h.name, "%s", fields[0]);
-        snprintf(h.label, sizeof h.label, "%s", fields[1]);
-        snprintf(h.category, sizeof h.category, "%s", fields[2]);
-        h.kind = (uint8_t)atoi(fields[3]);
-        h.lat = atof(fields[4]);
-        h.lon = atof(fields[5]);
-        h.pack = -1;
-        A.history[A.nhistory++] = h;
+        char *fields[8];
+        int nf = split_tabs(line, fields, 8);
+        em_hit_t h;
+        if (parse_hit(fields, nf, &h)) A.history[A.nhistory++] = h;
     }
     fclose(f);
+}
+
+// ------------------------------------------------------------------ saved places
+
+static void save_saved(void) {
+    char p[300];
+    app_path(p, sizeof p, "user/saved.tsv");
+    FILE *f = fopen(p, "w");
+    if (!f) return;
+    static const char *tags[] = {"star", "home", "work"};
+    for (int i = 0; i < A.nsaved; i++) {
+        fprintf(f, "%s\t", tags[A.saved[i].tag]);
+        print_hit(f, &A.saved[i].h);
+    }
+    fclose(f);
+}
+
+static void load_saved(void) {
+    char p[300], line[768];
+    app_path(p, sizeof p, "user/saved.tsv");
+    FILE *f = fopen(p, "r");
+    if (!f) return;
+    while (A.nsaved < MAX_SAVED && fgets(line, sizeof line, f)) {
+        char *fields[9];
+        int nf = split_tabs(line, fields, 9);
+        if (nf < 7) continue;
+        saved_t sv;
+        sv.tag = strcmp(fields[0], "home") == 0 ? SAVED_HOME : strcmp(fields[0], "work") == 0 ? SAVED_WORK : SAVED_STAR;
+        if (parse_hit(fields + 1, nf - 1, &sv.h)) A.saved[A.nsaved++] = sv;
+    }
+    fclose(f);
+}
+
+int app_saved_find(const em_hit_t *h, int tag) {
+    for (int i = 0; i < A.nsaved; i++)
+        if ((tag < 0 || A.saved[i].tag == tag) && same_place(&A.saved[i].h, h)) return i;
+    return -1;
+}
+
+const saved_t *app_saved_tagged(int tag) {
+    for (int i = 0; i < A.nsaved; i++)
+        if (A.saved[i].tag == tag) return &A.saved[i];
+    return NULL;
+}
+
+void app_saved_remove(int i) {
+    if (i < 0 || i >= A.nsaved) return;
+    memmove(&A.saved[i], &A.saved[i + 1], sizeof(saved_t) * (A.nsaved - i - 1));
+    A.nsaved--;
+    save_saved();
+}
+
+void app_saved_set(const em_hit_t *h, int tag) {
+    if (tag == SAVED_STAR) {
+        int i = app_saved_find(h, SAVED_STAR);
+        if (i >= 0) {
+            app_saved_remove(i);
+            return;
+        }
+    } else {
+        // one home, one work
+        for (int i = A.nsaved - 1; i >= 0; i--)
+            if (A.saved[i].tag == tag) {
+                memmove(&A.saved[i], &A.saved[i + 1], sizeof(saved_t) * (A.nsaved - i - 1));
+                A.nsaved--;
+            }
+    }
+    if (A.nsaved == MAX_SAVED) return;
+    A.saved[A.nsaved].h = *h;
+    A.saved[A.nsaved].tag = tag;
+    A.nsaved++;
+    save_saved();
+}
+
+// ------------------------------------------------------------------ trip computer
+
+static void save_trip(void) {
+    char p[300];
+    app_path(p, sizeof p, "user/trip.txt");
+    FILE *f = fopen(p, "w");
+    if (!f) return;
+    fprintf(f, "dist_m=%.1f\ndrive_s=%.1f\nmax_mps=%.2f\nodo_m=%.1f\n", A.trip.dist_m, A.trip.drive_s, A.trip.max_mps,
+            A.trip.odo_m);
+    fclose(f);
+    A.trip.dirty = false;
+    A.trip.last_save = app_now_s();
+}
+
+static void load_trip(void) {
+    char p[300], line[96];
+    app_path(p, sizeof p, "user/trip.txt");
+    FILE *f = fopen(p, "r");
+    if (!f) return;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "dist_m=%lf", &A.trip.dist_m) == 1) continue;
+        if (sscanf(line, "drive_s=%lf", &A.trip.drive_s) == 1) continue;
+        if (sscanf(line, "max_mps=%lf", &A.trip.max_mps) == 1) continue;
+        sscanf(line, "odo_m=%lf", &A.trip.odo_m);
+    }
+    fclose(f);
+}
+
+void app_trip_reset(void) {
+    A.trip.dist_m = 0;
+    A.trip.drive_s = 0;
+    A.trip.max_mps = 0;
+    save_trip();
+}
+
+// Adds the distance since the previous fix (moving, plausible jumps only).
+static void trip_update(const em_fix_t *f) {
+    em_fix_t *p = &A.trip.last;
+    if (p->valid && f->valid) {
+        double dt = (f->unix_time && p->unix_time) ? (double)(f->unix_time - p->unix_time) : 0.2;
+        if (dt <= 0) dt = 0.2;
+        double d = em_haversine_m(p->lat, p->lon, f->lat, f->lon);
+        bool moving = f->speed_mps > 1.0f;
+        if (moving && dt < 10 && d < 70 * dt + 20) {
+            A.trip.dist_m += d;
+            A.trip.odo_m += d;
+            A.trip.drive_s += dt;
+            if (f->speed_mps > A.trip.max_mps && f->speed_mps < 90) A.trip.max_mps = f->speed_mps;
+            A.trip.dirty = true;
+        }
+    }
+    if (f->valid && (f->speed_mps > 1.0f || !p->valid)) *p = *f;
+    else if (f->valid) p->unix_time = f->unix_time;  // parked: keep the point, update the clock
 }
 
 // ------------------------------------------------------------------ workers
@@ -266,36 +424,96 @@ static void run_job(job_t *j) {
             snprintf(j->error, sizeof j->error, "No routing data on the SD card");
             return;
         }
-        em_snap_t from, to;
+        em_router_set_avoid(A.router, j->avoid);
+        em_snap_t pts[MAX_TRIP_STOPS + 2];
+        int np = 0;
         em_snap_opts_t of = {.heading = j->heading, .destination = false, .max_m = 300};
         em_snap_opts_t ot = {.heading = -1, .destination = true, .max_m = 3000};
-        if (!em_router_snap(A.router, j->lat, j->lon, &of, &from)) {
+        if (!em_router_snap(A.router, j->lat, j->lon, &of, &pts[np])) {
             of.max_m = 3000;
             of.heading = -1;
-            if (!em_router_snap(A.router, j->lat, j->lon, &of, &from)) {
+            if (!em_router_snap(A.router, j->lat, j->lon, &of, &pts[np])) {
                 snprintf(j->error, sizeof j->error, "You're not near a road");
                 return;
             }
         }
-        if (!em_router_snap(A.router, j->lat2, j->lon2, &ot, &to)) {
+        np++;
+        for (int i = 0; i < j->nstops && i < MAX_TRIP_STOPS; i++) {
+            if (!em_router_snap(A.router, j->stop_lat[i], j->stop_lon[i], &ot, &pts[np])) {
+                snprintf(j->error, sizeof j->error, "Stop %d isn't near a road", i + 1);
+                return;
+            }
+            np++;
+        }
+        if (!em_router_snap(A.router, j->lat2, j->lon2, &ot, &pts[np])) {
             snprintf(j->error, sizeof j->error, "The destination isn't near a road");
             return;
         }
+        np++;
         em_route_t rt;
         double t0 = app_now_s();
-        if (!em_router_route(A.router, &from, &to, &rt)) {
-            snprintf(j->error, sizeof j->error, "No route found");
+        bool ok = np > 2 ? em_router_route_via(A.router, pts, np, &rt) : em_router_route(A.router, &pts[0], &pts[1], &rt);
+        if (!ok) {
+            snprintf(j->error, sizeof j->error,
+                     j->avoid ? "No route found with these avoid options" : "No route found");
             return;
         }
+        em_route_t alts[MAX_ROUTES - 1];
+        int na = 0;  // alternatives come from a follow-up job (JOB_ALTS)
         j->elapsed = app_now_s() - t0;
         j->guide = calloc(1, sizeof(em_guide_t));
         if (!em_guide_init(j->guide, A.router, &rt)) {
             free(j->guide);
             j->guide = NULL;
+            for (int i = 0; i < na; i++) em_route_free(&alts[i]);
             snprintf(j->error, sizeof j->error, "No route found");
             return;
         }
+        j->nalts = 0;
+        for (int i = 0; i < na; i++) {
+            em_guide_t *g = calloc(1, sizeof(em_guide_t));
+            if (g && em_guide_init(g, A.router, &alts[i])) {
+                j->alts[j->nalts++] = g;
+            } else {
+                if (g) em_guide_free(g);
+                free(g);
+                em_route_free(&alts[i]);
+            }
+        }
         j->ok = true;
+    } else if (j->type == JOB_ALTS) {
+        j->ok = false;
+        j->nalts = 0;
+        if (A.router && j->main_edges) {
+            em_router_set_avoid(A.router, j->avoid);
+            em_snap_t a, b;
+            em_snap_opts_t of = {.heading = j->heading, .destination = false, .max_m = 300};
+            em_snap_opts_t ot = {.heading = -1, .destination = true, .max_m = 3000};
+            bool sa = em_router_snap(A.router, j->lat, j->lon, &of, &a);
+            if (!sa) {
+                of.max_m = 3000;
+                of.heading = -1;
+                sa = em_router_snap(A.router, j->lat, j->lon, &of, &a);
+            }
+            if (sa && em_router_snap(A.router, j->lat2, j->lon2, &ot, &b)) {
+                em_route_t main = {.n_edges = j->n_main_edges, .edges = j->main_edges};
+                em_route_t alts[MAX_ROUTES - 1];
+                int na = em_router_alternatives(A.router, &a, &b, &main, alts, MAX_ROUTES - 1);
+                for (int i = 0; i < na; i++) {
+                    em_guide_t *g = calloc(1, sizeof(em_guide_t));
+                    if (g && em_guide_init(g, A.router, &alts[i])) {
+                        j->alts[j->nalts++] = g;
+                    } else {
+                        if (g) em_guide_free(g);
+                        free(g);
+                        em_route_free(&alts[i]);
+                    }
+                }
+                j->ok = true;
+            }
+        }
+        free(j->main_edges);
+        j->main_edges = NULL;
     } else if (j->type == JOB_WHATSHERE) {
         j->text[0] = 0;
         if (A.router) {
@@ -312,6 +530,19 @@ static void run_job(job_t *j) {
     }
 }
 
+static void free_guide(em_guide_t *g) {
+    if (!g) return;
+    em_guide_free(g);
+    free(g);
+}
+
+static void job_drop_guides(job_t *j) {
+    free_guide(j->guide);
+    j->guide = NULL;
+    for (int i = 0; i < j->nalts; i++) free_guide(j->alts[i]);
+    j->nalts = 0;
+}
+
 static void *job_worker(void *arg) {
     (void)arg;
     for (;;) {
@@ -323,9 +554,8 @@ static void *job_worker(void *arg) {
         pthread_mutex_unlock(&A.job_lock);
         run_job(&j);
         pthread_mutex_lock(&A.job_lock);
-        if (A.job_has_result && A.job_result.guide) {  // never collected: drop it
-            em_guide_free(A.job_result.guide);
-            free(A.job_result.guide);
+        if (A.job_has_result) {  // never collected: drop it
+            job_drop_guides(&A.job_result);
         }
         A.job_result = j;
         A.job_has_result = true;
@@ -338,6 +568,7 @@ static void *job_worker(void *arg) {
 void app_submit(const job_t *j) {
     static uint32_t seq;
     pthread_mutex_lock(&A.job_lock);
+    if (A.job_pending && A.job_next.main_edges) free(A.job_next.main_edges);  // replaced before it ran
     A.job_next = *j;
     A.job_next.seq = ++seq;
     A.job_pending = true;
@@ -389,15 +620,29 @@ static void on_fix(const em_fix_t *f) {
             if (A.cam.zoom < 14) A.cam.zoom = 15;
         }
     }
+    trip_update(f);
     if (A.nav.active && f->valid) {
         em_guide_state_t st;
         em_guide_update(A.nav.guide, f->lat, f->lon, f->speed_mps > 2 ? f->heading : -1, f->speed_mps, &st);
         A.nav.st = st;
         A.nav.have_state = true;
+        int reached = A.nav.stops_base + st.stops_passed;
+        if (reached > A.nav.stops_seen && reached <= A.nav.nstops) {
+            A.nav.stops_seen = reached;
+            snprintf(A.nav.stop_msg, sizeof A.nav.stop_msg, "Arrived at %s", A.nav.stops[reached - 1].name);
+            A.nav.stop_msg_until = app_now_s() + 8;
+        }
         if (st.off_route && !A.nav.rerouting && !st.arrived) {
             A.nav.rerouting = true;
+            // Reroute through the stops not reached yet.
+            A.nav.stops_base = reached;
             job_t j = {.type = JOB_ROUTE, .lat = f->lat, .lon = f->lon, .heading = f->speed_mps > 2 ? f->heading : -1,
-                       .lat2 = A.nav.dest.lat, .lon2 = A.nav.dest.lon, .reroute = true};
+                       .lat2 = A.nav.dest.lat, .lon2 = A.nav.dest.lon, .reroute = true, .avoid = A.avoid};
+            for (int i = reached; i < A.nav.nstops; i++) {
+                j.stop_lat[j.nstops] = A.nav.stops[i].lat;
+                j.stop_lon[j.nstops] = A.nav.stops[i].lon;
+                j.nstops++;
+            }
             app_submit(&j);
         }
         if (st.arrived && !A.nav.arrived) {
@@ -551,12 +796,41 @@ static void project_line(const em_camera_t *cam, const int32_t *lat, const int32
     *count = c;
 }
 
+static void draw_line(em_canvas_t *c, const em_camera_t *cam, const em_guide_t *g, uint16_t casing, uint16_t fill,
+                      float w) {
+    em_raster_t *R = em_map_raster(A.map);
+    static float *sx, *sy;
+    static uint32_t cap;
+    if (cap < g->route.n_pts + 2) {
+        cap = g->route.n_pts + 2;
+        sx = realloc(sx, sizeof(float) * cap);
+        sy = realloc(sy, sizeof(float) * cap);
+    }
+    uint32_t n;
+    project_line(cam, g->route.lat, g->route.lon, 0, g->route.n_pts, sx, sy, &n, cap);
+    em_raster_begin(R, c->w, c->h);
+    em_raster_stroke(R, sx, sy, (int)n, w + 3);
+    em_raster_fill(R, c, 0, 0, casing, 255);
+    em_raster_begin(R, c->w, c->h);
+    em_raster_stroke(R, sx, sy, (int)n, w);
+    em_raster_fill(R, c, 0, 0, fill, 255);
+}
+
 static void draw_route(void *ctx, em_canvas_t *c, const em_camera_t *cam) {
     (void)ctx;
     em_guide_t *g = A.nav.active ? A.nav.guide : A.preview;
     if (!g || g->route.n_pts < 2) return;
     const em_palette_t *P = em_style_palette(em_map_night(A.map));
     em_raster_t *R = em_map_raster(A.map);
+    float w = (float)fmax(5, fmin(14, (cam->zoom - 9) * 1.4));
+    if (!A.nav.active) {
+        // other route options in gray, under the chosen one
+        bool night = em_map_night(A.map);
+        for (int i = 0; i < A.nroutes; i++)
+            if (A.routes[i] && A.routes[i] != g)
+                draw_line(c, cam, A.routes[i], em_hex(night ? 0x3C4043 : 0x9AA5B1), em_hex(night ? 0x7C8691 : 0xBCC6D0),
+                          w);
+    }
     static float *sx, *sy;
     static uint32_t cap;
     if (cap < g->route.n_pts + 2) {
@@ -574,7 +848,6 @@ static void draw_route(void *ctx, em_canvas_t *c, const em_camera_t *cam) {
         sx[0] = x;
         sy[0] = y;
     }
-    float w = (float)fmax(5, fmin(14, (cam->zoom - 9) * 1.4));
     // draw in chunks (the rasterizer works on the whole screen)
     em_raster_begin(R, c->w, c->h);
     em_raster_stroke(R, sx, sy, (int)n, w + 3);
@@ -583,6 +856,19 @@ static void draw_route(void *ctx, em_canvas_t *c, const em_camera_t *cam) {
     em_raster_stroke(R, sx, sy, (int)n, w);
     em_raster_fill(R, c, 0, 0, P->route, 255);
     // direction chevrons are left out: Google draws a plain line
+    // intermediate stops: white dots with a dark ring
+    for (uint32_t v = 0; v < g->route.n_via; v++) {
+        uint32_t k = g->route.via_pt[v];
+        if (k >= g->route.n_pts) continue;
+        float x, y;
+        em_map_to_screen(cam, c->w, c->h, em_merc_x(g->route.lon[k] * 1e-7), em_merc_y(g->route.lat[k] * 1e-7), &x, &y);
+        em_raster_begin(R, c->w, c->h);
+        em_raster_circle(R, x, y, 10);
+        em_raster_fill(R, c, 0, 0, em_hex(0x3C4043), 255);
+        em_raster_begin(R, c->w, c->h);
+        em_raster_circle(R, x, y, 7);
+        em_raster_fill(R, c, 0, 0, em_hex(0xFFFFFF), 255);
+    }
 }
 
 static void draw_pin(em_canvas_t *c, em_raster_t *R, float x, float y, uint16_t color) {
@@ -712,21 +998,78 @@ void app_set_theme(int theme) {
 
 // ------------------------------------------------------------------ navigation
 
-void app_preview_set(em_guide_t *g) {
-    if (A.preview) {
-        em_guide_free(A.preview);
-        free(A.preview);
-    }
-    A.preview = g;
+void app_routes_set(em_guide_t **gs, int n) {
+    for (int i = 0; i < A.nroutes; i++) free_guide(A.routes[i]);
+    A.nroutes = 0;
+    for (int i = 0; i < n && i < MAX_ROUTES; i++)
+        if (gs[i]) A.routes[A.nroutes++] = gs[i];
+    A.route_choice = 0;
+    A.preview = A.nroutes ? A.routes[0] : NULL;
     A.overlay_dirty = true;
+}
+
+void app_preview_set(em_guide_t *g) { app_routes_set(&g, g ? 1 : 0); }
+
+void app_route_choose(int i) {
+    if (i < 0 || i >= A.nroutes) return;
+    A.route_choice = i;
+    A.preview = A.routes[i];
+    A.overlay_dirty = true;
+}
+
+void app_route_request(double dest_lat, double dest_lon, bool want_alts) {
+    double lat, lon;
+    float heading = -1;
+    if (!app_position(&lat, &lon, &heading)) {
+        lat = em_merc_lat(A.cam.y);
+        lon = em_merc_lon(A.cam.x);
+        heading = -1;
+    }
+    job_t j = {.type = JOB_ROUTE, .lat = lat, .lon = lon, .heading = A.fix.speed_mps > 2 ? heading : -1,
+               .lat2 = dest_lat, .lon2 = dest_lon, .avoid = A.avoid, .want_alts = want_alts};
+    for (int i = 0; i < A.nstops; i++) {
+        j.stop_lat[i] = A.stops[i].lat;
+        j.stop_lon[i] = A.stops[i].lon;
+    }
+    j.nstops = A.nstops;
+    app_submit(&j);
+}
+
+// Alternatives after the best route is on screen (plain trips up to ~500 km;
+// longer ones take too long on the card to be worth it).
+void app_request_alternatives(const job_t *rj) {
+    if (!A.preview || rj->nstops > 0 || A.preview->route.total_m > 500000) return;
+    job_t j = {.type = JOB_ALTS, .lat = rj->lat, .lon = rj->lon, .lat2 = rj->lat2, .lon2 = rj->lon2,
+               .heading = rj->heading, .avoid = rj->avoid};
+    j.n_main_edges = A.preview->route.n_edges;
+    j.main_edges = malloc(sizeof(em_leg_edge_t) * j.n_main_edges);
+    if (!j.main_edges) return;
+    memcpy(j.main_edges, A.preview->route.edges, sizeof(em_leg_edge_t) * j.n_main_edges);
+    j.main_m = (float)A.preview->route.total_m;
+    app_submit(&j);
+}
+
+int app_stops_remaining(void) {
+    if (!A.nav.active) return A.nstops;
+    int r = A.nav.nstops - (A.nav.stops_base + A.nav.st.stops_passed);
+    return r > 0 ? r : 0;
 }
 
 void app_nav_start(void) {
     if (!A.preview) return;
     A.nav.active = true;
     A.nav.guide = A.preview;
+    // the chosen route leaves the options list; the rest are dropped
+    for (int i = 0; i < A.nroutes; i++)
+        if (A.routes[i] != A.preview) free_guide(A.routes[i]);
+    A.nroutes = 0;
     A.preview = NULL;
     A.nav.dest = A.place;
+    memcpy(A.nav.stops, A.stops, sizeof A.stops);
+    A.nav.nstops = A.nstops;
+    A.nav.stops_base = 0;
+    A.nav.stops_seen = 0;
+    A.nav.stop_msg_until = 0;
     A.nav.arrived = false;
     A.nav.rerouting = false;
     A.nav.have_state = false;
@@ -740,16 +1083,15 @@ void app_nav_start(void) {
 }
 
 void app_nav_stop(void) {
-    if (A.nav.guide) {
-        em_guide_free(A.nav.guide);
-        free(A.nav.guide);
-    }
+    free_guide(A.nav.guide);
     memset(&A.nav, 0, sizeof A.nav);
+    A.nstops = 0;
     A.heading_up = false;
     A.cam.anchor_x = 0.5f;
     A.cam.anchor_y = 0.5f;
     A.cam.bearing = 0;
     em_map_set_detail(A.map, 0);
+    if (A.trip.dirty) save_trip();
     A.overlay_dirty = true;
 }
 
@@ -762,6 +1104,7 @@ static void collect_job(void) {
     job_t j = A.job_result;
     A.job_has_result = false;
     A.job_result.guide = NULL;
+    A.job_result.nalts = 0;
     bool stale = A.job_pending;  // a newer request is queued
     pthread_mutex_unlock(&A.job_lock);
     if (j.type == JOB_SEARCH) {
@@ -770,21 +1113,22 @@ static void collect_job(void) {
         if (j.reroute) {
             A.nav.rerouting = false;
             if (A.nav.active && j.ok) {
-                em_guide_free(A.nav.guide);
-                free(A.nav.guide);
+                free_guide(A.nav.guide);
                 A.nav.guide = j.guide;
+                j.guide = NULL;
                 A.nav.have_state = false;
                 if (A.fix.valid) on_fix(&A.fix);
-            } else if (j.guide) {
-                em_guide_free(j.guide);
-                free(j.guide);
             }
-        } else if (stale && j.guide) {
-            em_guide_free(j.guide);
-            free(j.guide);
+            job_drop_guides(&j);
+        } else if (stale) {
+            job_drop_guides(&j);
         } else {
             ui_route_ready(&j);
+            job_drop_guides(&j);  // whatever the UI didn't take
         }
+    } else if (j.type == JOB_ALTS) {
+        if (!stale) ui_alternatives_ready(&j);
+        job_drop_guides(&j);
     } else if (j.type == JOB_WHATSHERE) {
         ui_whatshere(&j);
     }
@@ -814,6 +1158,8 @@ void app_init(const app_config_t *cfg) {
     em_nmea_init(&A.nmea);
     load_settings();
     load_history();
+    load_saved();
+    load_trip();
     double t0 = app_now_s();
     load_data();
     A.load_ms = (app_now_s() - t0) * 1000;
@@ -858,6 +1204,7 @@ void app_tick(uint32_t now_ms) {
         A.theme_check = now;
         update_theme(false);
     }
+    if (A.trip.dirty && now - A.trip.last_save > 60) save_trip();
     update_camera();
     bool moved = memcmp(&A.cam, &A.drawn_cam, sizeof A.cam) != 0;
     bool follow_motion = A.follow && A.fix.valid && A.fix.speed_mps > 1.5f;

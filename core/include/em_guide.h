@@ -112,7 +112,7 @@ typedef struct {
 
 // Cameras to look for along routes (kept by the caller, sorted by latitude
 // as the routing file stores them).
-void em_guide_set_cameras(const em_camera_t *cams, int n);
+void em_guide_set_cameras(const em_road_camera_t *cams, int n);
 
 // Parses a turn:lanes value; `want` is the maneuver; returns the lane count.
 int em_parse_lanes(const char *s, em_mtype_t want, em_lane_t *out, int max);

@@ -380,10 +380,10 @@ void em_router_lanes(em_router_t *r, uint32_t edge, bool reverse, char *out, int
     }
 }
 
-int em_router_cameras(em_router_t *r, em_camera_t **out) {
+int em_router_cameras(em_router_t *r, em_road_camera_t **out) {
     *out = NULL;
     if (r->version < 2 || !r->n_cameras) return 0;
-    em_camera_t *c = malloc(sizeof(em_camera_t) * r->n_cameras);
+    em_road_camera_t *c = malloc(sizeof(em_road_camera_t) * r->n_cameras);
     uint8_t *buf = malloc(12ull * r->n_cameras);
     if (!c || !buf || !em_file_read(r->f, r->off2[3], buf, 12ull * r->n_cameras)) {
         free(c);
