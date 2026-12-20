@@ -339,14 +339,16 @@ void app_trip_reset(void) {
 }
 
 // Adds the distance since the previous fix (moving, plausible jumps only).
+// Time comes from the device clock: GPS times are whole seconds, too coarse
+// at 5 fixes a second.
 static void trip_update(const em_fix_t *f) {
     em_fix_t *p = &A.trip.last;
+    double now = app_now_s();
     if (p->valid && f->valid) {
-        double dt = (f->unix_time && p->unix_time) ? (double)(f->unix_time - p->unix_time) : 0.2;
-        if (dt <= 0) dt = 0.2;
+        double dt = now - A.trip.last_t;
         double d = em_haversine_m(p->lat, p->lon, f->lat, f->lon);
         bool moving = f->speed_mps > 1.0f;
-        if (moving && dt < 10 && d < 70 * dt + 20) {
+        if (moving && dt > 0 && dt < 10 && d < 70 * dt + 20) {
             A.trip.dist_m += d;
             A.trip.odo_m += d;
             A.trip.drive_s += dt;
@@ -354,8 +356,10 @@ static void trip_update(const em_fix_t *f) {
             A.trip.dirty = true;
         }
     }
-    if (f->valid && (f->speed_mps > 1.0f || !p->valid)) *p = *f;
-    else if (f->valid) p->unix_time = f->unix_time;  // parked: keep the point, update the clock
+    if (f->valid) {
+        if (f->speed_mps > 1.0f || !p->valid) *p = *f;  // parked: keep the point
+        A.trip.last_t = now;
+    }
 }
 
 // ------------------------------------------------------------------ workers

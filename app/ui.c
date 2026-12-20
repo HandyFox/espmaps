@@ -1796,7 +1796,9 @@ void ui_tick(void) {
 void app_debug_command(const char *cmd) {
     char a[128];
     double x, y, z;
-    if (sscanf(cmd, "search %127[^\n]", a) == 1) {
+    if (strcmp(cmd, "searchbox") == 0) {
+        open_search(NULL);
+    } else if (sscanf(cmd, "search %127[^\n]", a) == 1) {
         open_search(NULL);
         lv_textarea_set_text(search_ta, a);
         show(kb, false);

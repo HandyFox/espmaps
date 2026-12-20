@@ -143,6 +143,7 @@ typedef struct {
         double last_save;
         bool dirty;
         em_fix_t last;
+        double last_t;  // device clock at `last`
     } trip;
 } app_t;
 
